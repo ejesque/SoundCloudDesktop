@@ -23,6 +23,7 @@ pub const SC_SUCCESS: Color = Color::rgb(34.0 / 255.0, 197.0 / 255.0, 94.0 / 255
 pub const SC_DANGER: Color = Color::rgb(239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0);
 
 pub static LOGO_PNG: &[u8] = include_bytes!("../../assets/logo.png");
+pub static APP_ICON_PNG: &[u8] = include_bytes!("../../assets/app_icon.png");
 pub static ICON_ICO: &[u8] = include_bytes!("../../assets/app_icon.ico");
 
 pub fn default_install_dir() -> PathBuf {
@@ -52,12 +53,6 @@ pub fn start_menu_dir() -> Option<PathBuf> {
     })
 }
 
-pub fn is_russian_locale() -> bool {
-    std::env::var("LANG")
-        .map(|l| l.to_lowercase().starts_with("ru"))
-        .unwrap_or(true)
-}
-
 pub fn load_logo_image(ctx: &mut Context) -> Option<(ImageId, f32)> {
     let img = image::load_from_memory(LOGO_PNG).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
@@ -66,14 +61,74 @@ pub fn load_logo_image(ctx: &mut Context) -> Option<(ImageId, f32)> {
     Some((id, aspect))
 }
 
+/// Square 256x256 centered app icon for the Windows taskbar & window titlebar.
 pub fn window_icon() -> Option<rust_glass::WindowIcon> {
-    let img = image::load_from_memory(LOGO_PNG).ok()?.to_rgba8();
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     Some(rust_glass::WindowIcon {
         rgba: img.into_raw(),
         width: w,
         height: h,
     })
+}
+
+/// Compact capsule `EN / RU` language switcher for the Setup & Uninstall headers.
+pub fn paint_lang_switcher(ui: &mut Ui, ru: &mut bool) {
+    let pill_w = 68.0;
+    let pill_h = 24.0;
+    let pill_rect = ui.allocate(vec2(pill_w, pill_h));
+    let half = pill_w * 0.5;
+    let en_rect = Rect::from_min_size(pill_rect.min, vec2(half, pill_h));
+    let ru_rect = Rect::from_min_size(vec2(pill_rect.min.x + half, pill_rect.min.y), vec2(half, pill_h));
+
+    let en_resp = ui.interact(ui.make_id("lang_en"), en_rect, Sense::Click);
+    let ru_resp = ui.interact(ui.make_id("lang_ru"), ru_rect, Sense::Click);
+    if en_resp.hovered || ru_resp.hovered {
+        ui.ctx.set_cursor_pointer();
+    }
+    if en_resp.clicked {
+        *ru = false;
+    }
+    if ru_resp.clicked {
+        *ru = true;
+    }
+
+    let style = TextStyle::new(11.5).weight(Weight::Semibold);
+    let en_layout = ui.layout_text("EN", &style);
+    let ru_layout = ui.layout_text("RU", &style);
+
+    let mut p = ui.painter();
+    p.fill(pill_rect, Corner::Capsule, Color::rgba(1.0, 1.0, 1.0, 0.06));
+    p.stroke(pill_rect, Corner::Capsule, 1.0, Color::rgba(1.0, 1.0, 1.0, 0.12));
+
+    let active_rect = if *ru { ru_rect } else { en_rect }.shrink(2.0);
+    p.fill(active_rect, Corner::Capsule, SC_ORANGE.alpha(0.92));
+
+    let en_col = if !*ru {
+        Color::WHITE
+    } else if en_resp.hovered {
+        Color::white(0.92)
+    } else {
+        Color::white(0.58)
+    };
+    let ru_col = if *ru {
+        Color::WHITE
+    } else if ru_resp.hovered {
+        Color::white(0.92)
+    } else {
+        Color::white(0.58)
+    };
+
+    p.text(
+        en_rect.center() - en_layout.size * 0.5,
+        &en_layout,
+        en_col,
+    );
+    p.text(
+        ru_rect.center() - ru_layout.size * 0.5,
+        &ru_layout,
+        ru_col,
+    );
 }
 
 pub fn apply_installer_theme(ctx: &mut Context) {

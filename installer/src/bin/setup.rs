@@ -4,7 +4,7 @@ use rust_glass::prelude::*;
 use soundcloud_installer::{
     APP_NAME, APP_VERSION, SC_DANGER, SC_ORANGE, SC_SUCCESS, apply_installer_theme,
     create_windows_shortcut, default_install_dir, desktop_shortcut_path, extract_payload,
-    is_russian_locale, load_logo_image, paint_installer_backdrop, register_windows_uninstall,
+    load_logo_image, paint_installer_backdrop, paint_lang_switcher, register_windows_uninstall,
     start_menu_dir, stop_running_app, window_icon,
 };
 use std::path::{Path, PathBuf};
@@ -46,7 +46,7 @@ impl SetupApp {
             launch_after: true,
             stage: SetupStage::Configure,
             logo: None,
-            ru: is_russian_locale(),
+            ru: false,
         }
     }
 
@@ -74,7 +74,7 @@ impl SetupApp {
         self.stage = SetupStage::Installing(progress);
 
         std::thread::spawn(move || {
-            let res = run_install_steps(&dir, desktop, start_menu, true, |frac, step| {
+            let res = run_install_steps(&dir, desktop, start_menu, true, ru, |frac, step| {
                 if let Ok(mut g) = p_clone.lock() {
                     g.fraction = frac;
                     g.status = step.to_string();
@@ -100,9 +100,17 @@ fn run_install_steps(
     desktop: bool,
     start_menu: bool,
     register_uninstall: bool,
+    ru: bool,
     mut report: impl FnMut(f32, &str),
 ) -> anyhow::Result<()> {
-    report(0.08, "Stopping previous instance...");
+    report(
+        0.08,
+        if ru {
+            "Остановка запущенной копии..."
+        } else {
+            "Stopping previous instance..."
+        },
+    );
     stop_running_app();
 
     let total_bytes = extract_payload(PAYLOAD_ZIP, install_dir, |f, file| {
@@ -113,7 +121,14 @@ fn run_install_steps(
     let uninstall_exe = install_dir.join("Uninstall.exe");
 
     if desktop {
-        report(0.84, "Creating Desktop shortcut...");
+        report(
+            0.84,
+            if ru {
+                "Создание ярлыка на рабочем столе..."
+            } else {
+                "Creating Desktop shortcut..."
+            },
+        );
         if let Some(lnk) = desktop_shortcut_path() {
             let _ = create_windows_shortcut(
                 &lnk,
@@ -126,7 +141,14 @@ fn run_install_steps(
     }
 
     if start_menu {
-        report(0.90, "Creating Start Menu shortcuts...");
+        report(
+            0.90,
+            if ru {
+                "Создание ярлыков в меню «Пуск»..."
+            } else {
+                "Creating Start Menu shortcuts..."
+            },
+        );
         if let Some(sm) = start_menu_dir() {
             let _ = create_windows_shortcut(
                 &sm.join("SoundCloudDesktop.lnk"),
@@ -146,11 +168,18 @@ fn run_install_steps(
     }
 
     if register_uninstall {
-        report(0.96, "Registering Windows Uninstall entry...");
+        report(
+            0.96,
+            if ru {
+                "Регистрация в «Приложениях Windows»..."
+            } else {
+                "Registering Windows Uninstall entry..."
+            },
+        );
         register_windows_uninstall(install_dir, total_bytes)?;
     }
 
-    report(1.0, "Completed");
+    report(1.0, if ru { "Готово" } else { "Completed" });
     Ok(())
 }
 
@@ -206,13 +235,18 @@ impl App for SetupApp {
                             Color::WHITE,
                         );
                     }
-                    let title = format!("{} {} Setup", APP_NAME, APP_VERSION);
+                    let title = if self.ru {
+                        format!("Установка {} {}", APP_NAME, APP_VERSION)
+                    } else {
+                        format!("{} {} Setup", APP_NAME, APP_VERSION)
+                    };
                     ui.styled_text(
                         &title,
                         TextStyle::new(18.0).weight(Weight::Semibold),
                         Color::WHITE,
                     );
                     ui.spacer();
+                    paint_lang_switcher(ui, &mut self.ru);
                     let close_r = ui.allocate_response(Vec2::splat(26.0), Sense::Click);
                     if close_r.hovered {
                         ui.ctx.set_cursor_pointer();
@@ -436,7 +470,7 @@ fn main() -> Result<(), String> {
             wait_for_pid_exit(pid, std::time::Duration::from_secs(5));
         }
         let dir = custom_dir.unwrap_or_else(default_install_dir);
-        run_install_steps(&dir, !no_shortcuts, !no_shortcuts, !no_reg, |_, _| {})
+        run_install_steps(&dir, !no_shortcuts, !no_shortcuts, !no_reg, false, |_, _| {})
             .map_err(|e| e.to_string())?;
         if relaunch {
             let exe = dir.join("soundcloud-rs.exe");
