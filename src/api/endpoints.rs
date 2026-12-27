@@ -1,0 +1,972 @@
+use crate::api::SoundCloudClient;
+use crate::models::*;
+use anyhow::Result;
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchCategory {
+    Everything,
+    Tracks,
+    People,
+    Playlists,
+    Albums,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchTimeFilter {
+    Any,
+    LastHour,
+    LastDay,
+    LastWeek,
+    LastMonth,
+    LastYear,
+}
+
+impl SearchTimeFilter {
+    pub fn api_value(self) -> Option<&'static str> {
+        match self {
+            Self::Any => None,
+            Self::LastHour => Some("last_hour"),
+            Self::LastDay => Some("last_day"),
+            Self::LastWeek => Some("last_week"),
+            Self::LastMonth => Some("last_month"),
+            Self::LastYear => Some("last_year"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchDurationFilter {
+    Any,
+    Short,
+    Medium,
+    Long,
+    Epic,
+}
+
+impl SearchDurationFilter {
+    pub fn api_value(self) -> Option<&'static str> {
+        match self {
+            Self::Any => None,
+            Self::Short => Some("short"),
+            Self::Medium => Some("medium"),
+            Self::Long => Some("long"),
+            Self::Epic => Some("epic"),
+        }
+    }
+}
+
+impl SoundCloudClient {
+    pub async fn get_me(&self) -> Result<User> {
+        self.api_get_json("/me", &[]).await
+    }
+
+    /// Official SoundCloud Home feed (`mixed-selections`: "More of what you like", "Made for you",
+    /// Daily Drops, Weekly Wave, Charts, Stations, etc.).
+    ///
+    /// Follows `next_href` for up to 3 pages (~40-60 shelves), fills under-populated shelves that
+    /// expose `items.next_href`, and batch-hydrates any stub tracks across all shelves.
+    pub async fn get_mixed_selections(&self) -> Result<CollectionResponse<MixedSelection>> {
+        let mut all_shelves: Vec<MixedSelection> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut next_href: Option<String> = None;
+
+        const MAX_PAGES: usize = 3;
+        for page in 0..MAX_PAGES {
+            let resp: CollectionResponse<MixedSelection> = if let Some(ref next) = next_href {
+                match self.api_get_json(next, &[]).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::debug!("Stopping mixed-selections pagination at page {}: {}", page, e);
+                        break;
+                    }
+                }
+            } else {
+                self.api_get_json(
+                    "/mixed-selections",
+                    &[
+                        ("variant_ids", String::new()),
+                        ("linked_partitioning", "1".into()),
+                        ("limit", "20".into()),
+                    ],
+                )
+                .await?
+            };
+
+            for shelf in resp.collection {
+                let key = shelf.shelf_key();
+                if seen_keys.insert(key) {
+                    all_shelves.push(shelf);
+                }
+            }
+
+            next_href = resp.next_href.filter(|h| !h.trim().is_empty());
+            if next_href.is_none() || all_shelves.len() >= 45 {
+                break;
+            }
+        }
+
+        // Best-effort: top up any half-empty shelf that has an `items.next_href` cursor.
+        for shelf in &mut all_shelves {
+            if shelf.items.collection.len() < 10 {
+                if let Some(items_next) = shelf.items.next_href.clone().filter(|h| !h.trim().is_empty()) {
+                    if let Ok(more) = self
+                        .api_get_json::<CollectionResponse<serde_json::Value>>(&items_next, &[])
+                        .await
+                    {
+                        shelf.items.collection.extend(more.collection);
+                        shelf.items.next_href = more.next_href;
+                    }
+                }
+            }
+        }
+
+        // Hydrate any stub track entries inside shelves (e.g. `{"kind":"track","id":123}` without title/user).
+        let mut stub_ids: Vec<u64> = Vec::new();
+        let mut stub_seen: HashSet<u64> = HashSet::new();
+        for shelf in &all_shelves {
+            for val in &shelf.items.collection {
+                if let Some(id) = extract_stub_track_id(val) {
+                    if stub_seen.insert(id) {
+                        stub_ids.push(id);
+                    }
+                }
+            }
+        }
+
+        if !stub_ids.is_empty() {
+            if let Ok(hydrated) = self.get_tracks_by_ids(&stub_ids).await {
+                let map: std::collections::HashMap<u64, serde_json::Value> = hydrated
+                    .into_iter()
+                    .filter_map(|t| {
+                        let id = t.id;
+                        serde_json::to_value(t).ok().map(|mut v| {
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.entry("kind".to_string())
+                                    .or_insert_with(|| serde_json::Value::String("track".to_string()));
+                            }
+                            (id, v)
+                        })
+                    })
+                    .collect();
+                for shelf in &mut all_shelves {
+                    for val in &mut shelf.items.collection {
+                        if let Some(id) = extract_stub_track_id(val) {
+                            if let Some(full) = map.get(&id) {
+                                *val = full.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(CollectionResponse {
+            collection: all_shelves,
+            next_href,
+        })
+    }
+
+    /// Official SoundCloud System Playlist resolver (More of what you like, Made for you,
+    /// Daily Drops, Weekly Wave, Stations, Trending playlists).
+    ///
+    /// Accepts raw URNs (`soundcloud:system-playlists:...`), URL-encoded URNs, full API URLs,
+    /// or numeric playlist IDs (falling back cleanly to `/playlists/{id}` hydration).
+    pub async fn get_system_playlist(&self, urn: &str) -> Result<Playlist> {
+        let trimmed = urn.trim();
+
+        // Handle pure numeric playlist IDs or `soundcloud:playlists:<id>` URNs via `/playlists/{id}`
+        if let Some(numeric_id) = extract_numeric_playlist_id(trimmed) {
+            return self.get_playlist(numeric_id).await;
+        }
+
+        let primary_path = normalize_system_playlist_path(trimmed, false);
+        let mut playlist: Playlist = match self.api_get_json(&primary_path, &[]).await {
+            Ok(pl) => pl,
+            Err(first_err) => {
+                // Retry with explicit percent-encoded colons if the raw path failed
+                let encoded_path = normalize_system_playlist_path(trimmed, true);
+                if encoded_path != primary_path {
+                    self.api_get_json(&encoded_path, &[])
+                        .await
+                        .map_err(|_| first_err)?
+                } else {
+                    return Err(first_err);
+                }
+            }
+        };
+
+        if playlist.kind.is_none() {
+            playlist.kind = Some("system-playlist".to_string());
+        }
+        if playlist.urn.is_none() && !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+            let clean_urn = trimmed
+                .trim_start_matches("/system-playlists/")
+                .trim_start_matches("system-playlists/")
+                .trim_start_matches('/');
+            if !clean_urn.is_empty() {
+                playlist.urn = Some(clean_urn.to_string());
+            }
+        }
+
+        self.hydrate_playlist_tracks(&mut playlist).await;
+        Ok(playlist)
+    }
+
+    async fn hydrate_playlist_tracks(&self, playlist: &mut Playlist) {
+        let stub_ids: Vec<u64> = playlist
+            .tracks
+            .iter()
+            .filter(|t| t.is_stub() && t.id != 0)
+            .map(|t| t.id)
+            .collect();
+        if stub_ids.is_empty() {
+            return;
+        }
+        if let Ok(hydrated) = self.get_tracks_by_ids(&stub_ids).await {
+            let map: std::collections::HashMap<u64, Track> =
+                hydrated.into_iter().map(|t| (t.id, t)).collect();
+            for t in &mut playlist.tracks {
+                if t.is_stub() {
+                    if let Some(full) = map.get(&t.id) {
+                        *t = full.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Official SoundCloud "Artists you should follow" sidebar suggestions.
+    pub async fn get_suggested_users(&self) -> Result<CollectionResponse<User>> {
+        self.api_get_json(
+            "/me/suggested/users",
+            &[("limit", "6".to_string())],
+        )
+        .await
+    }
+
+    /// Official SoundCloud Library Stations.
+    pub async fn get_my_stations(&self) -> Result<CollectionResponse<Playlist>> {
+        self.api_get_json(
+            "/me/stations",
+            &[("limit", "25".to_string())],
+        )
+        .await
+    }
+
+    /// Official SoundCloud User Profile "All" tab (`/stream/users/{id}`).
+    pub async fn get_user_all_stream(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+    ) -> Result<CollectionResponse<StreamItem>> {
+        if let Some(next) = next_href {
+            return self.api_get_json(next, &[]).await;
+        }
+        self.api_get_json(
+            &format!("/stream/users/{}", user_id),
+            &[
+                ("limit", "25".to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ],
+        )
+        .await
+    }
+
+    /// Official SoundCloud Library liked & owned playlists/albums.
+    pub async fn get_user_playlists_liked_and_owned(
+        &self,
+        user_id: u64,
+    ) -> Result<CollectionResponse<LikeItem>> {
+        self.api_get_json(
+            &format!("/users/{}/playlists/liked_and_owned", user_id),
+            &[
+                ("limit", "50".to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ],
+        )
+        .await
+    }
+
+    pub async fn get_feed(
+        &self,
+        next_href: Option<&str>,
+    ) -> Result<CollectionResponse<StreamItem>> {
+        if let Some(next) = next_href {
+            return self.api_get_json(next, &[]).await;
+        }
+        self.api_get_json(
+            "/stream",
+            &[
+                ("limit", "25".to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ],
+        )
+        .await
+    }
+
+    pub async fn search(
+        &self,
+        category: SearchCategory,
+        query: &str,
+        time_filter: SearchTimeFilter,
+        duration_filter: SearchDurationFilter,
+        next_href: Option<&str>,
+    ) -> Result<(Vec<SearchResultItem>, Option<String>)> {
+        let raw: CollectionResponse<serde_json::Value> = if let Some(next) = next_href {
+            self.api_get_json(next, &[]).await?
+        } else {
+            let path = match category {
+                SearchCategory::Everything => "/search",
+                SearchCategory::Tracks => "/search/tracks",
+                SearchCategory::People => "/search/users",
+                SearchCategory::Playlists => "/search/playlists_without_albums",
+                SearchCategory::Albums => "/search/albums",
+            };
+            let mut params = vec![
+                ("q", query.to_string()),
+                ("limit", "24".to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ];
+            if let Some(t) = time_filter.api_value() {
+                params.push(("filter.created_at", t.to_string()));
+            }
+            if let Some(d) = duration_filter.api_value() {
+                params.push(("filter.duration", d.to_string()));
+            }
+            self.api_get_json(path, &params).await?
+        };
+
+        let mut items = Vec::with_capacity(raw.collection.len());
+        for val in raw.collection {
+            let kind = val
+                .get("kind")
+                .and_then(|k| k.as_str())
+                .unwrap_or_default();
+            match (category, kind) {
+                (_, "track") | (SearchCategory::Tracks, _) => {
+                    if let Ok(t) = serde_json::from_value::<Track>(val) {
+                        if t.id != 0 {
+                            items.push(SearchResultItem::Track(t));
+                        }
+                    }
+                }
+                (_, "user") | (SearchCategory::People, _) => {
+                    if let Ok(u) = serde_json::from_value::<User>(val) {
+                        if u.id != 0 {
+                            items.push(SearchResultItem::User(u));
+                        }
+                    }
+                }
+                (_, "playlist") | (SearchCategory::Playlists | SearchCategory::Albums, _) => {
+                    if let Ok(p) = serde_json::from_value::<Playlist>(val) {
+                        if p.id != 0 {
+                            items.push(SearchResultItem::Playlist(p));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok((items, raw.next_href))
+    }
+
+    pub async fn get_track(&self, track_id: u64) -> Result<Track> {
+        self.api_get_json(&format!("/tracks/{}", track_id), &[])
+            .await
+    }
+
+    pub async fn get_tracks_by_ids(&self, ids: &[u64]) -> Result<Vec<Track>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut all = Vec::new();
+        for chunk in ids.chunks(50) {
+            let joined = chunk
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let batch: Vec<Track> = self
+                .api_get_json("/tracks", &[("ids", joined)])
+                .await
+                .unwrap_or_default();
+            all.extend(batch);
+        }
+        Ok(all)
+    }
+
+    pub async fn get_track_comments(
+        &self,
+        track_id: u64,
+        next_href: Option<&str>,
+    ) -> Result<CollectionResponse<Comment>> {
+        if let Some(next) = next_href {
+            return self.api_get_json(next, &[]).await;
+        }
+        self.api_get_json(
+            &format!("/tracks/{}/comments", track_id),
+            &[
+                ("sort", "newest".to_string()),
+                ("limit", "60".to_string()),
+                ("threaded", "0".to_string()),
+                ("filter_replies", "0".to_string()),
+            ],
+        )
+        .await
+    }
+
+    pub async fn post_comment(
+        &self,
+        track_id: u64,
+        body: &str,
+        timestamp_ms: u64,
+    ) -> Result<Comment> {
+        #[derive(serde::Serialize)]
+        struct CommentBody<'a> {
+            body: &'a str,
+            timestamp: u64,
+        }
+        #[derive(serde::Serialize)]
+        struct Payload<'a> {
+            comment: CommentBody<'a>,
+        }
+        self.api_post_json(
+            &format!("/tracks/{}/comments", track_id),
+            &Payload {
+                comment: CommentBody {
+                    body,
+                    timestamp: timestamp_ms,
+                },
+            },
+        )
+        .await
+    }
+
+    pub async fn get_related_tracks(
+        &self,
+        track_id: u64,
+        limit: usize,
+    ) -> Result<CollectionResponse<Track>> {
+        self.api_get_json(
+            &format!("/tracks/{}/related", track_id),
+            &[("limit", limit.to_string())],
+        )
+        .await
+    }
+
+    pub async fn get_waveform(&self, waveform_url: &str) -> Result<WaveformData> {
+        let resp = self.http().get(waveform_url).send().await?.error_for_status()?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn get_playlist(&self, playlist_id: u64) -> Result<Playlist> {
+        let mut playlist: Playlist = self
+            .api_get_json(&format!("/playlists/{}", playlist_id), &[("representation", "full".into())])
+            .await?;
+
+        // SoundCloud returns stub tracks (only `id`) after the first 5 tracks in large playlists.
+        self.hydrate_playlist_tracks(&mut playlist).await;
+        Ok(playlist)
+    }
+
+    pub async fn get_user(&self, user_id: u64) -> Result<User> {
+        self.api_get_json(&format!("/users/{}", user_id), &[]).await
+    }
+
+    pub async fn get_user_tracks(
+        &self,
+        user_id: u64,
+        popular: bool,
+        next_href: Option<&str>,
+    ) -> Result<CollectionResponse<Track>> {
+        if let Some(next) = next_href {
+            return self.api_get_json(next, &[]).await;
+        }
+        let path = if popular {
+            format!("/users/{}/toptracks", user_id)
+        } else {
+            format!("/users/{}/tracks", user_id)
+        };
+        self.api_get_json(
+            &path,
+            &[
+                ("limit", "25".to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ],
+        )
+        .await
+    }
+
+    pub async fn get_user_playlists(
+        &self,
+        user_id: u64,
+        albums_only: bool,
+        next_href: Option<&str>,
+    ) -> Result<CollectionResponse<Playlist>> {
+        if let Some(next) = next_href {
+            return self.api_get_json(next, &[]).await;
+        }
+        let path = if albums_only {
+            format!("/users/{}/albums", user_id)
+        } else {
+            format!("/users/{}/playlists_without_albums", user_id)
+        };
+        self.api_get_json(
+            &path,
+            &[
+                ("limit", "25".to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ],
+        )
+        .await
+    }
+
+    pub async fn get_user_likes(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+    ) -> Result<CollectionResponse<LikeItem>> {
+        if let Some(next) = next_href {
+            return self.api_get_json(next, &[]).await;
+        }
+        self.api_get_json(
+            &format!("/users/{}/track_likes", user_id),
+            &[
+                ("limit", "30".to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ],
+        )
+        .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn get_user_playlist_likes(
+        &self,
+        user_id: u64,
+    ) -> Result<CollectionResponse<LikeItem>> {
+        self.api_get_json(
+            &format!("/users/{}/playlist_likes", user_id),
+            &[
+                ("limit", "30".to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ],
+        )
+        .await
+    }
+
+    pub async fn get_user_reposts(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+    ) -> Result<CollectionResponse<StreamItem>> {
+        if let Some(next) = next_href {
+            return self.api_get_json(next, &[]).await;
+        }
+        self.api_get_json(
+            &format!("/stream/users/{}/reposts", user_id),
+            &[
+                ("limit", "25".to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ],
+        )
+        .await
+    }
+
+    pub async fn get_user_followings(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+    ) -> Result<CollectionResponse<User>> {
+        if let Some(next) = next_href {
+            return self.api_get_json(next, &[]).await;
+        }
+        self.api_get_json(
+            &format!("/users/{}/followings", user_id),
+            &[
+                ("limit", "30".to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ],
+        )
+        .await
+    }
+
+    pub async fn get_play_history(&self) -> Result<CollectionResponse<PlayHistoryItem>> {
+        self.api_get_json(
+            "/me/play-history/tracks",
+            &[("limit", "30".to_string())],
+        )
+        .await
+    }
+
+    /// Official SoundCloud Recently Played contexts (`/me/play-history/contexts`) returning
+    /// recently played playlists, albums, system-playlists, stations, and profiles.
+    #[allow(dead_code)]
+    pub async fn get_recently_played_contexts(
+        &self,
+    ) -> Result<CollectionResponse<PlayHistoryContextItem>> {
+        if !self.is_authenticated() {
+            return Ok(CollectionResponse::default());
+        }
+        self.api_get_json(
+            "/me/play-history/contexts",
+            &[
+                ("limit", "15".to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ],
+        )
+        .await
+    }
+
+    /// Combined Recently Played row matching `soundcloud.com` Home: merges `/me/play-history/contexts`
+    /// (playlists, albums, system playlists, stations) with `/me/play-history/tracks` in reverse
+    /// chronological order without duplicates.
+    #[allow(dead_code)]
+    pub async fn get_recently_played_home(&self) -> Result<Vec<HomeCardItem>> {
+        if !self.is_authenticated() {
+            return Ok(Vec::new());
+        }
+        let (contexts_res, tracks_res) = tokio::join!(
+            self.get_recently_played_contexts(),
+            self.get_play_history(),
+        );
+        let contexts = contexts_res.map(|c| c.collection).unwrap_or_default();
+        let tracks = tracks_res.map(|c| c.collection).unwrap_or_default();
+        Ok(merge_recently_played_items(contexts, tracks, 20))
+    }
+
+    pub async fn get_notifications(&self) -> Result<CollectionResponse<NotificationActivity>> {
+        self.api_get_json(
+            "/me/activities/all/own",
+            &[("limit", "30".to_string())],
+        )
+        .await
+    }
+
+    pub async fn get_my_like_ids(&self, user_id: u64) -> Result<HashSet<u64>> {
+        #[derive(serde::Deserialize)]
+        struct IdsResp {
+            #[serde(default)]
+            collection: Vec<u64>,
+        }
+        let resp: IdsResp = self
+            .api_get_json(
+                &format!("/users/{}/track_likes/ids", user_id),
+                &[("limit", "5000".to_string())],
+            )
+            .await?;
+        Ok(resp.collection.into_iter().collect())
+    }
+
+    pub async fn get_my_repost_ids(&self, user_id: u64) -> Result<HashSet<u64>> {
+        #[derive(serde::Deserialize)]
+        struct IdsResp {
+            #[serde(default)]
+            collection: Vec<u64>,
+        }
+        let resp: IdsResp = self
+            .api_get_json(
+                &format!("/users/{}/track_reposts/ids", user_id),
+                &[("limit", "5000".to_string())],
+            )
+            .await?;
+        Ok(resp.collection.into_iter().collect())
+    }
+
+    pub async fn get_my_following_ids(&self) -> Result<HashSet<u64>> {
+        #[derive(serde::Deserialize)]
+        struct IdsResp {
+            #[serde(default)]
+            collection: Vec<u64>,
+        }
+        let resp: IdsResp = self
+            .api_get_json("/me/followings/ids", &[("limit", "5000".to_string())])
+            .await?;
+        Ok(resp.collection.into_iter().collect())
+    }
+
+    pub async fn set_track_like(&self, user_id: u64, track_id: u64, liked: bool) -> Result<()> {
+        let path = format!("/users/{}/track_likes/{}", user_id, track_id);
+        if liked {
+            self.api_put_empty(&path).await
+        } else {
+            self.api_delete(&path).await
+        }
+    }
+
+    pub async fn set_track_repost(
+        &self,
+        user_id: u64,
+        track_id: u64,
+        reposted: bool,
+    ) -> Result<()> {
+        let path = format!("/users/{}/track_reposts/{}", user_id, track_id);
+        if reposted {
+            self.api_put_empty(&path).await
+        } else {
+            self.api_delete(&path).await
+        }
+    }
+
+    pub async fn set_playlist_like(
+        &self,
+        user_id: u64,
+        playlist_id: u64,
+        liked: bool,
+    ) -> Result<()> {
+        let path = format!("/users/{}/playlist_likes/{}", user_id, playlist_id);
+        if liked {
+            self.api_put_empty(&path).await
+        } else {
+            self.api_delete(&path).await
+        }
+    }
+
+    pub async fn set_follow(&self, target_user_id: u64, follow: bool) -> Result<()> {
+        let path = format!("/me/followings/{}", target_user_id);
+        if follow {
+            self.api_put_empty(&path).await
+        } else {
+            self.api_delete(&path).await
+        }
+    }
+
+    pub async fn create_playlist(
+        &self,
+        title: &str,
+        is_public: bool,
+        track_ids: &[u64],
+    ) -> Result<Playlist> {
+        #[derive(serde::Serialize)]
+        struct Inner<'a> {
+            title: &'a str,
+            sharing: &'a str,
+            tracks: &'a [u64],
+        }
+        #[derive(serde::Serialize)]
+        struct Body<'a> {
+            playlist: Inner<'a>,
+        }
+        self.api_post_json(
+            "/playlists",
+            &Body {
+                playlist: Inner {
+                    title,
+                    sharing: if is_public { "public" } else { "private" },
+                    tracks: track_ids,
+                },
+            },
+        )
+        .await
+    }
+
+    pub async fn update_playlist_tracks(
+        &self,
+        playlist_id: u64,
+        track_ids: &[u64],
+    ) -> Result<Playlist> {
+        #[derive(serde::Serialize)]
+        struct Inner<'a> {
+            tracks: &'a [u64],
+        }
+        #[derive(serde::Serialize)]
+        struct Body<'a> {
+            playlist: Inner<'a>,
+        }
+        self.api_put_json(
+            &format!("/playlists/{}", playlist_id),
+            &Body {
+                playlist: Inner { tracks: track_ids },
+            },
+        )
+        .await
+    }
+
+    pub async fn delete_playlist(&self, playlist_id: u64) -> Result<()> {
+        self.api_delete(&format!("/playlists/{}", playlist_id))
+            .await
+    }
+}
+
+/// Detects stub track objects inside `/mixed-selections` (`{"kind":"track","id":123}` without title/user).
+fn extract_stub_track_id(val: &serde_json::Value) -> Option<u64> {
+    let obj = val.as_object()?;
+    let kind = obj
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .or_else(|| obj.get("type").and_then(|v| v.as_str()));
+    if kind != Some("track") {
+        return None;
+    }
+    let id = obj.get("id").and_then(|v| v.as_u64())?;
+    if id == 0 {
+        return None;
+    }
+    let title_empty = obj
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true);
+    let user_missing = obj.get("user").map(|v| v.is_null()).unwrap_or(true);
+    if title_empty && user_missing {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// Extracts a numeric playlist ID if `raw` is a pure integer or `soundcloud:playlists:<id>`.
+pub(crate) fn extract_numeric_playlist_id(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Ok(id) = trimmed.parse::<u64>() {
+        if id != 0 {
+            return Some(id);
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("soundcloud:playlists:") {
+        if let Ok(id) = rest.parse::<u64>() {
+            if id != 0 {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+/// Normalizes a raw URN, percent-encoded URN, or full URL for `/system-playlists/{urn}`.
+pub(crate) fn normalize_system_playlist_path(raw: &str, encode_colons: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    let clean = trimmed
+        .trim_start_matches("/system-playlists/")
+        .trim_start_matches("system-playlists/")
+        .trim_start_matches('/');
+    let already_encoded = clean.contains("%3A") || clean.contains("%3a");
+    let segment = if encode_colons && !already_encoded {
+        clean
+            .replace('%', "%25")
+            .replace(':', "%3A")
+            .replace(' ', "%20")
+            .replace('#', "%23")
+            .replace('?', "%3F")
+    } else if !already_encoded {
+        clean
+            .replace(' ', "%20")
+            .replace('#', "%23")
+            .replace('?', "%3F")
+    } else {
+        clean.to_string()
+    };
+    format!("/system-playlists/{}", segment)
+}
+
+/// Merges `/me/play-history/contexts` and `/me/play-history/tracks` by `played_at` descending,
+/// deduplicating playlists/tracks cleanly for Home's Recently Played row.
+pub(crate) fn merge_recently_played_items(
+    contexts: Vec<PlayHistoryContextItem>,
+    tracks: Vec<PlayHistoryItem>,
+    limit: usize,
+) -> Vec<HomeCardItem> {
+    let mut entries: Vec<(u64, usize, HomeCardItem)> = Vec::new();
+    let mut seq = 0usize;
+
+    for ctx in contexts {
+        let ts = ctx.played_at.unwrap_or(0);
+        if let Some(item) = ctx.to_home_item() {
+            entries.push((ts, seq, item));
+            seq += 1;
+        }
+    }
+    for item in tracks {
+        let ts = item.played_at.unwrap_or(0);
+        if let Some(tr) = item.track {
+            if tr.id != 0 || !tr.title.trim().is_empty() {
+                entries.push((ts, seq, HomeCardItem::Track(tr)));
+                seq += 1;
+            }
+        }
+    }
+
+    // Sort newest first; preserve original order when timestamps are equal or absent
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for (_, _, item) in entries {
+        if seen.insert(item.dedup_key()) {
+            out.push(item);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_playlist_path_handles_raw_encoded_and_urls() {
+        let raw = "soundcloud:system-playlists:personalized-tracks::12345";
+        assert_eq!(
+            normalize_system_playlist_path(raw, false),
+            "/system-playlists/soundcloud:system-playlists:personalized-tracks::12345"
+        );
+        assert_eq!(
+            normalize_system_playlist_path(raw, true),
+            "/system-playlists/soundcloud%3Asystem-playlists%3Apersonalized-tracks%3A%3A12345"
+        );
+        let pre_encoded = "soundcloud%3Asystem-playlists%3Adaily-drops";
+        assert_eq!(
+            normalize_system_playlist_path(pre_encoded, true),
+            "/system-playlists/soundcloud%3Asystem-playlists%3Adaily-drops"
+        );
+        let full = "https://api-v2.soundcloud.com/system-playlists/soundcloud:system-playlists:charts-top:all-music:us";
+        assert_eq!(normalize_system_playlist_path(full, true), full);
+        assert_eq!(extract_numeric_playlist_id("soundcloud:playlists:98765"), Some(98765));
+        assert_eq!(extract_numeric_playlist_id("98765"), Some(98765));
+        assert_eq!(extract_numeric_playlist_id(raw), None);
+    }
+
+    #[test]
+    fn merge_recently_played_orders_by_timestamp_and_deduplicates() {
+        let ctx_pl: PlayHistoryContextItem = serde_json::from_value(serde_json::json!({
+            "played_at": 2000,
+            "type": "system-playlist",
+            "system-playlist": {
+                "id": "soundcloud:system-playlists:daily-drops::user1",
+                "title": "Daily Drops",
+                "kind": "system-playlist"
+            }
+        }))
+        .unwrap();
+
+        let tr1: PlayHistoryItem = serde_json::from_value(serde_json::json!({
+            "played_at": 3000,
+            "track": { "id": 101, "title": "Newest Track" }
+        }))
+        .unwrap();
+
+        let tr1_dup: PlayHistoryItem = serde_json::from_value(serde_json::json!({
+            "played_at": 1000,
+            "track": { "id": 101, "title": "Newest Track" }
+        }))
+        .unwrap();
+
+        let tr2: PlayHistoryItem = serde_json::from_value(serde_json::json!({
+            "played_at": 1500,
+            "track": { "id": 202, "title": "Older Track" }
+        }))
+        .unwrap();
+
+        let merged = merge_recently_played_items(vec![ctx_pl], vec![tr1, tr1_dup, tr2], 10);
+        assert_eq!(merged.len(), 3);
+        assert!(matches!(&merged[0], HomeCardItem::Track(t) if t.id == 101));
+        assert!(matches!(&merged[1], HomeCardItem::Playlist(p) if p.title == "Daily Drops"));
+        assert!(matches!(&merged[2], HomeCardItem::Track(t) if t.id == 202));
+    }
+}

@@ -1,0 +1,620 @@
+use crate::api::endpoints::{SearchCategory, SearchDurationFilter, SearchTimeFilter};
+use crate::assets::{Assets, FULL_UV, Icon as AppIcon};
+use crate::i18n::I18n;
+use crate::image_cache::ImageCache;
+use crate::models::User;
+use crate::ui::actions::{AppAction, LibraryTab, ProfileTab, Route};
+use crate::ui::components::{icon_button_png, paint_artwork, show_glass_tab_bar};
+use crate::ui::theme::{
+    BAR_SIDE_MARGIN, NAVBAR_HEIGHT, NAVBAR_TOP_MARGIN, SC_DANGER, SC_ORANGE, SC_ORANGE_HOVER,
+    SoundCloudPalette, floating_bar_material, rgba8, style_body, style_body_bold,
+    style_small_bold, window_pill_material,
+};
+use rust_glass::input::Key;
+use rust_glass::prelude::*;
+use rust_glass::widgets::press::PressEffect;
+
+/// Renders the floating smoked Liquid Glass Top Header Bar with:
+/// - Frameless drag-to-move on empty bar space & double-click maximize
+/// - Pure transparent official SoundCloud orange cloud logo (NO text wordmark, NO background box!)
+/// - Animated Liquid Glass sliding-pill tab bar (`Главная` / `Лента` / `Медиатека`)
+/// - Liquid Glass `TextEdit` search capsule with animated focus rim
+/// - Native Liquid Glass `Button::prominent` for `Войти` (1-click browser sign-in)
+/// - Liquid Glass icon buttons for Activity & Settings
+/// - Custom dark frosted 3-button Liquid Glass window controls pill (`—  □  ×`) on top right
+#[allow(clippy::too_many_arguments)]
+pub fn show_navbar(
+    ctx: &mut Context,
+    current_route: &Route,
+    search_input: &mut String,
+    focus_search_requested: &mut bool,
+    me: Option<&User>,
+    browser_auth_active: bool,
+    unread_notifications: usize,
+    pal: &SoundCloudPalette,
+    i18n: I18n,
+    assets: &mut Assets,
+    images: &mut ImageCache,
+    any_text_focused: &mut bool,
+    actions: &mut Vec<AppAction>,
+) {
+    let screen = ctx.screen;
+    let bar_rect = rect(
+        BAR_SIDE_MARGIN,
+        NAVBAR_TOP_MARGIN,
+        (screen.width() - BAR_SIDE_MARGIN * 2.0).max(320.0),
+        NAVBAR_HEIGHT,
+    );
+
+    let material = floating_bar_material(pal.is_dark);
+
+    Panel::new("sc_floating_navbar", bar_rect)
+        .corner(Corner::Radius(18.0))
+        .material(material)
+        .padding(0.0)
+        .order(Order::Bar)
+        .show(ctx, |ui| {
+            // Lowest-priority interactive hit rect across the full header bar for frameless window drag
+            let drag_resp = ui.interact(ui.make_id("window_drag_area"), bar_rect, Sense::Drag);
+            if drag_resp.double_clicked {
+                ui.ctx.toggle_maximize_window();
+            } else if drag_resp.pressed {
+                ui.ctx.start_window_drag();
+            }
+
+            let inner = bar_rect.shrink2(vec2(14.0, 0.0));
+            let pill_w = 108.0;
+            let pill_h = 32.0;
+            let pill_rect = Rect::from_min_size(
+                vec2(inner.max.x - pill_w, bar_rect.center().y - pill_h * 0.5),
+                vec2(pill_w, pill_h),
+            );
+
+            // Single-line layout left of the window controls pill
+            let row_rect = Rect {
+                min: vec2(inner.min.x, bar_rect.min.y),
+                max: vec2(pill_rect.min.x - 12.0, bar_rect.max.y),
+            };
+
+            // 1 & 2. Left cluster: Brand logo + Liquid Glass sliding-pill primary tabs
+            let left_tabs_max_x = ui.row_in_rect("navbar_left", row_rect, |ui| {
+                ui.spacing = 12.0;
+
+                // Pure transparent official SoundCloud orange cloud logo (ZERO text, ZERO box!)
+                let logo_h = 23.0;
+                let logo_w = (logo_h * assets.logo_aspect_ratio()).round();
+                let brand_resp = ui.allocate_response(vec2(logo_w + 6.0, 34.0), Sense::Click);
+                if brand_resp.hovered {
+                    ui.ctx.set_cursor_pointer();
+                }
+                let logo_hov = ui
+                    .ctx
+                    .animate_bool(brand_resp.id.with("lhov"), brand_resp.hovered, Tuning::PRESS);
+                let scale = 1.0 + logo_hov * 0.06;
+                let logo_rect = Rect::from_center_size(
+                    brand_resp.rect.center(),
+                    vec2(logo_w * scale, logo_h * scale),
+                );
+                assets.paint_logo(ui, logo_rect);
+                if brand_resp.clicked {
+                    actions.push(AppAction::Navigate(Route::Home));
+                }
+
+                // Animated Liquid Glass sliding-pill primary tabs (NO Back arrow!)
+                let active_tab = match current_route {
+                    Route::Home => Some(0),
+                    Route::Feed => Some(1),
+                    Route::Library(_) => Some(2),
+                    _ => None,
+                };
+                let tabs = [
+                    (Some(AppIcon::Home), i18n.t("Главная", "Home")),
+                    (Some(AppIcon::FEED), i18n.t("Лента", "Feed")),
+                    (Some(AppIcon::Library), i18n.t("Медиатека", "Library")),
+                ];
+                if let Some(idx) =
+                    show_glass_tab_bar(ui, assets, "navbar_primary", &tabs, active_tab, pal)
+                {
+                    match idx {
+                        0 => actions.push(AppAction::Navigate(Route::Home)),
+                        1 => actions.push(AppAction::Navigate(Route::Feed)),
+                        2 => actions.push(AppAction::Navigate(Route::Library(LibraryTab::Overview))),
+                        _ => {}
+                    }
+                }
+
+                ui.used().max.x
+            });
+
+            // 4. Right cluster: Activity, Account & Settings flushed right next to the window pill
+            let mut right_controls_min_x = row_rect.max.x;
+            ui.row_in_rect("navbar_right", row_rect, |ui| {
+                ui.spacing = 12.0;
+                ui.spacer();
+                right_controls_min_x = ui.next_pos().x;
+
+                if let Some(user) = me {
+                    let notif_label = if unread_notifications > 0 {
+                        format!("{}", unread_notifications)
+                    } else {
+                        String::new()
+                    };
+                    nav_icon_or_label(
+                        ui,
+                        assets,
+                        AppIcon::Bell,
+                        &notif_label,
+                        matches!(current_route, Route::Notifications),
+                        pal,
+                        || actions.push(AppAction::Navigate(Route::Notifications)),
+                    );
+
+                    // Profile avatar + username + plain Go+ indicator
+                    let avatar = user.avatar_high_res();
+                    let (_, av_resp) = paint_artwork(
+                        ui,
+                        images,
+                        avatar.as_deref(),
+                        Vec2::splat(28.0),
+                        14.0,
+                        pal,
+                    );
+                    let uname_style = style_body_bold().truncate(110.0);
+                    let uname_layout = ui.layout_text(user.display_name(), &uname_style);
+                    let uname_resp =
+                        ui.allocate_response(vec2(uname_layout.size.x, 28.0), Sense::Click);
+                    if uname_resp.hovered {
+                        ui.ctx.set_cursor_pointer();
+                    }
+                    ui.painter().text(
+                        vec2(
+                            uname_resp.rect.min.x,
+                            uname_resp.rect.center().y - uname_layout.size.y * 0.5,
+                        ),
+                        &uname_layout,
+                        if uname_resp.hovered {
+                            SC_ORANGE_HOVER
+                        } else {
+                            pal.navbar_text
+                        },
+                    );
+                    if user.is_go_plus() {
+                        let go_l = ui.layout_text(user.subscription_label(), &style_small_bold());
+                        let gr = ui.allocate(vec2(go_l.size.x, 28.0));
+                        ui.painter().text(
+                            vec2(gr.min.x, gr.center().y - go_l.size.y * 0.5),
+                            &go_l,
+                            SC_ORANGE,
+                        );
+                    }
+                    if av_resp.clicked || uname_resp.clicked {
+                        actions.push(AppAction::Navigate(Route::Profile(
+                            user.id,
+                            ProfileTab::All,
+                        )));
+                    }
+                } else {
+                    // Native rust-glass Liquid Glass prominent Sign-In button (1-click browser auth!)
+                    let label = if browser_auth_active {
+                        i18n.t("Ожидание...", "Waiting...")
+                    } else {
+                        i18n.t("Войти", "Sign in")
+                    };
+                    let sign_resp = ui.add(Button::new(label).prominent());
+                    if sign_resp.hovered {
+                        ui.ctx.set_cursor_pointer();
+                    }
+                    if sign_resp.clicked {
+                        actions.push(AppAction::Navigate(Route::Settings));
+                        if !browser_auth_active {
+                            actions.push(AppAction::StartBrowserSignIn);
+                        }
+                    }
+                }
+
+                // Settings Liquid Glass icon button
+                let settings_active = matches!(current_route, Route::Settings);
+                if icon_button_png(
+                    ui,
+                    assets,
+                    AppIcon::Settings,
+                    Vec2::splat(32.0),
+                    17.0,
+                    if settings_active {
+                        SC_ORANGE
+                    } else {
+                        pal.navbar_muted
+                    },
+                    if settings_active {
+                        SC_ORANGE
+                    } else {
+                        pal.navbar_text
+                    },
+                    pal.surface_hover,
+                    true,
+                )
+                .clicked
+                {
+                    actions.push(AppAction::Navigate(Route::Settings));
+                }
+            });
+
+            // 3. Recessed Liquid Glass Search Capsule centered horizontally at `bar_rect.center().x`
+            // (clamped cleanly between `left_tabs_max_x + 16.0` and `right_controls_min_x - 16.0`)
+            let search_min_x = left_tabs_max_x + 16.0;
+            let search_max_x = (right_controls_min_x - 16.0).max(search_min_x + 100.0);
+            let avail_search_w = (search_max_x - search_min_x).max(0.0);
+            let desired_search_w = (bar_rect.width() * 0.28).clamp(200.0, 360.0);
+            let search_w = desired_search_w.min(avail_search_w);
+            if search_w >= 80.0 {
+                let ideal_x = bar_rect.center().x - search_w * 0.5;
+                let clamped_x = ideal_x.clamp(search_min_x, (search_max_x - search_w).max(search_min_x));
+                let search_box = Rect::from_min_size(
+                    vec2(clamped_x, bar_rect.center().y - 17.0),
+                    vec2(search_w, 34.0),
+                );
+                let was_focused: bool = ui.ctx.get(Id::new("navbar_search_was_focused"));
+                let focus_t = ui.ctx.animate_bool(
+                    Id::new("navbar_search_focus_anim"),
+                    was_focused,
+                    Tuning::SMOOTH,
+                );
+                let search_bg = if pal.is_dark {
+                    rgba8(4, 4, 7, 190).lerp(rgba8(12, 12, 18, 220), focus_t)
+                } else {
+                    rgba8(232, 232, 236, 195).lerp(rgba8(255, 255, 255, 235), focus_t)
+                };
+                let border_col = pal.divider.lerp(SC_ORANGE.alpha(0.75), focus_t);
+                let search_icon_id = assets.icon_id(ui.ctx, AppIcon::Search);
+                {
+                    let mut p = ui.painter();
+                    p.fill(search_box, Corner::Capsule, search_bg);
+                    p.stroke(search_box, Corner::Capsule, 1.0 + focus_t * 0.5, border_col);
+                    let ic = Rect::from_center_size(
+                        vec2(search_box.min.x + 16.0, search_box.center().y),
+                        Vec2::splat(14.0),
+                    );
+                    p.image(
+                        ic,
+                        0.0,
+                        search_icon_id,
+                        FULL_UV,
+                        pal.navbar_muted.lerp(SC_ORANGE, focus_t),
+                    );
+                }
+
+                let clear_room = if search_input.is_empty() { 10.0 } else { 30.0 };
+                let edit_rect = Rect {
+                    min: vec2(search_box.min.x + 30.0, search_box.min.y),
+                    max: vec2(search_box.max.x - clear_room, search_box.max.y),
+                };
+                let mut enter_pressed = false;
+                let mut search_edit_id = None;
+                ui.in_rect("navbar_search_edit", edit_rect, |ui| {
+                    let resp = ui.add(
+                        TextEdit::new(search_input)
+                            .frameless()
+                            .width(edit_rect.width().max(60.0))
+                            .style(style_body())
+                            .hint(i18n.t("Поиск треков и артистов", "Search tracks & artists")),
+                    );
+                    search_edit_id = Some(resp.id);
+                    if resp.focused {
+                        *any_text_focused = true;
+                    }
+                    if was_focused
+                        && ui.ctx.input.key_once(Key::Enter)
+                        && !search_input.trim().is_empty()
+                    {
+                        enter_pressed = true;
+                    }
+                    ui.ctx.set(Id::new("navbar_search_was_focused"), resp.focused);
+                });
+                if *focus_search_requested {
+                    if let Some(id) = search_edit_id {
+                        ui.ctx.set_focus(Some(id));
+                    }
+                    *focus_search_requested = false;
+                }
+                if enter_pressed {
+                    let q = search_input.trim().to_string();
+                    if !q.is_empty() {
+                        actions.push(AppAction::SubmitSearch {
+                            query: q,
+                            category: SearchCategory::Everything,
+                            time: SearchTimeFilter::Any,
+                            duration: SearchDurationFilter::Any,
+                        });
+                    }
+                }
+                if !search_input.is_empty() {
+                    let clr_r = Rect::from_center_size(
+                        vec2(search_box.max.x - 16.0, search_box.center().y),
+                        Vec2::splat(20.0),
+                    );
+                    let clr_resp = ui.interact(ui.make_id("search_clear"), clr_r, Sense::Click);
+                    if clr_resp.hovered {
+                        ui.ctx.set_cursor_pointer();
+                    }
+                    let x_id = assets.icon_id(ui.ctx, AppIcon::X);
+                    let mut p = ui.painter();
+                    let ir = Rect::from_center_size(clr_r.center(), Vec2::splat(12.0));
+                    p.image(
+                        ir,
+                        0.0,
+                        x_id,
+                        FULL_UV,
+                        if clr_resp.hovered {
+                            pal.navbar_text
+                        } else {
+                            pal.navbar_muted
+                        },
+                    );
+                    if clr_resp.clicked {
+                        search_input.clear();
+                    }
+                }
+            }
+
+            // 5. Custom dark frosted 3-button Liquid Glass Window Controls pill (`— □ ×`)
+            paint_window_controls_pill(ui, assets, pill_rect, pal);
+        });
+}
+
+fn paint_window_controls_pill(
+    ui: &mut Ui,
+    assets: &mut Assets,
+    pill_rect: Rect,
+    pal: &SoundCloudPalette,
+) {
+    let pill_id = ui.make_id("window_controls_pill");
+    let mut g = Glass::new(pill_rect, Corner::Capsule, window_pill_material(pal.is_dark));
+    ui.ctx.prepare_glass(pill_id, &mut g, false);
+    {
+        let mut p = ui.painter();
+        p.glass(&g);
+        p.stroke(
+            pill_rect,
+            Corner::Capsule,
+            1.0,
+            if pal.is_dark {
+                rgba8(255, 255, 255, 16)
+            } else {
+                rgba8(0, 0, 0, 20)
+            },
+        );
+    }
+
+    let is_max = ui.ctx.is_window_maximized();
+    let seg_w = pill_rect.width() / 3.0;
+    let controls = [
+        (
+            "win_min",
+            AppIcon::MINIMIZE,
+            false,
+            Rect::from_min_size(pill_rect.min, vec2(seg_w, pill_rect.height())),
+        ),
+        (
+            "win_max",
+            if is_max {
+                AppIcon::RESTORE
+            } else {
+                AppIcon::MAXIMIZE
+            },
+            false,
+            Rect::from_min_size(
+                vec2(pill_rect.min.x + seg_w, pill_rect.min.y),
+                vec2(seg_w, pill_rect.height()),
+            ),
+        ),
+        (
+            "win_close",
+            AppIcon::CLOSE,
+            true,
+            Rect::from_min_size(
+                vec2(pill_rect.min.x + seg_w * 2.0, pill_rect.min.y),
+                vec2(seg_w, pill_rect.height()),
+            ),
+        ),
+    ];
+
+    for (tag, icon, is_close, seg_rect) in controls {
+        let id = ui.make_id(tag);
+        let resp = ui.interact(id, seg_rect, Sense::Click);
+        if resp.hovered {
+            ui.ctx.set_cursor_pointer();
+        }
+        let gel = PressEffect::update(ui.ctx, &resp, 0.5);
+        let hov = gel.hover;
+        let icon_id = assets.icon_id(ui.ctx, icon);
+        let base_fg = if pal.is_dark {
+            rgba8(212, 212, 222, 220)
+        } else {
+            rgba8(52, 52, 60, 215)
+        };
+        let hov_fg = if is_close {
+            Color::WHITE
+        } else if pal.is_dark {
+            Color::WHITE
+        } else {
+            Color::BLACK
+        };
+        let fg = base_fg.lerp(hov_fg, hov);
+        let hover_bg = if is_close {
+            SC_DANGER.alpha(0.88 * hov)
+        } else if pal.is_dark {
+            Color::white(0.12 * hov)
+        } else {
+            Color::black(0.08 * hov)
+        };
+
+        let mut p = ui.painter();
+        if hov > 0.02 {
+            p.fill(seg_rect.shrink(2.0), Corner::Capsule, hover_bg);
+        }
+        let icon_sz = if is_max && icon == AppIcon::RESTORE {
+            13.0
+        } else if icon == AppIcon::MAXIMIZE {
+            12.5
+        } else {
+            14.0
+        };
+        let ir = Rect::from_center_size(seg_rect.center(), Vec2::splat(icon_sz * gel.scale));
+        p.image(ir, 0.0, icon_id, FULL_UV, fg);
+
+        if resp.clicked {
+            match tag {
+                "win_min" => ui.ctx.minimize_window(),
+                "win_max" => ui.ctx.toggle_maximize_window(),
+                "win_close" => ui.ctx.close_window(),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn nav_icon_or_label(
+    ui: &mut Ui,
+    assets: &mut Assets,
+    icon: AppIcon,
+    count_label: &str,
+    active: bool,
+    pal: &SoundCloudPalette,
+    on_click: impl FnOnce(),
+) {
+    let layout = if count_label.is_empty() {
+        None
+    } else {
+        Some(ui.layout_text(count_label, &style_small_bold()))
+    };
+    let w = if let Some(ref l) = layout {
+        30.0 + l.size.x + 6.0
+    } else {
+        32.0
+    };
+    let resp = ui.allocate_response(vec2(w, 32.0), Sense::Click);
+    if resp.hovered {
+        ui.ctx.set_cursor_pointer();
+    }
+    let gel = PressEffect::update(ui.ctx, &resp, 0.8);
+    let hov = gel.hover;
+    let fg = if active {
+        SC_ORANGE
+    } else {
+        pal.navbar_muted.lerp(pal.navbar_text, hov)
+    };
+    let icon_id = assets.icon_id(ui.ctx, icon);
+    let mut p = ui.painter();
+    if hov > 0.02 || active {
+        let bg = if active {
+            SC_ORANGE.alpha(0.16)
+        } else {
+            pal.surface_hover.fade(hov)
+        };
+        p.fill(gel.rect, Corner::Capsule, bg);
+    }
+    let icon_x = if layout.is_some() {
+        gel.rect.min.x + 15.0
+    } else {
+        gel.rect.center().x
+    };
+    let ir = Rect::from_center_size(
+        vec2(icon_x, gel.rect.center().y),
+        Vec2::splat(16.0 * gel.scale),
+    );
+    p.image(ir, 0.0, icon_id, FULL_UV, fg);
+    if let Some(l) = layout {
+        p.text(
+            vec2(icon_x + 12.0, gel.rect.center().y - l.size.y * 0.5),
+            &l,
+            SC_ORANGE,
+        );
+    }
+    if resp.clicked {
+        on_click();
+    }
+}
+
+/// Invisible 5px edge & 10px corner frameless window resize handles (active only when restored).
+pub fn show_window_resize_handles(ctx: &mut Context) {
+    if ctx.is_window_maximized() {
+        return;
+    }
+    let s = ctx.screen;
+    let edge = 5.0;
+    let corner = 10.0;
+    let layer = ctx.layer(Id::new("frameless_resize_handles"), Order::Tooltip);
+
+    let zones: [(&str, ResizeDirection, Rect); 8] = [
+        (
+            "rz_nw",
+            ResizeDirection::NorthWest,
+            rect(s.min.x, s.min.y, corner, corner),
+        ),
+        (
+            "rz_ne",
+            ResizeDirection::NorthEast,
+            rect(s.max.x - corner, s.min.y, corner, corner),
+        ),
+        (
+            "rz_sw",
+            ResizeDirection::SouthWest,
+            rect(s.min.x, s.max.y - corner, corner, corner),
+        ),
+        (
+            "rz_se",
+            ResizeDirection::SouthEast,
+            rect(s.max.x - corner, s.max.y - corner, corner, corner),
+        ),
+        (
+            "rz_n",
+            ResizeDirection::North,
+            rect(
+                s.min.x + corner,
+                s.min.y,
+                (s.width() - corner * 2.0).max(1.0),
+                edge,
+            ),
+        ),
+        (
+            "rz_s",
+            ResizeDirection::South,
+            rect(
+                s.min.x + corner,
+                s.max.y - edge,
+                (s.width() - corner * 2.0).max(1.0),
+                edge,
+            ),
+        ),
+        (
+            "rz_w",
+            ResizeDirection::West,
+            rect(
+                s.min.x,
+                s.min.y + corner,
+                edge,
+                (s.height() - corner * 2.0).max(1.0),
+            ),
+        ),
+        (
+            "rz_e",
+            ResizeDirection::East,
+            rect(
+                s.max.x - edge,
+                s.min.y + corner,
+                edge,
+                (s.height() - corner * 2.0).max(1.0),
+            ),
+        ),
+    ];
+
+    for (tag, dir, zone) in zones {
+        let resp = ctx.interact(Id::new(tag), zone, Rect::EVERYTHING, layer, Sense::Drag);
+        if resp.hovered || resp.held {
+            ctx.set_cursor(dir.cursor());
+        }
+        if resp.pressed {
+            ctx.start_window_resize(dir);
+        }
+    }
+}

@@ -1,0 +1,24 @@
+# Rust build artifacts
+/target/
+/installer/target/
+/installer/payload.zip
+/dist/
+Cargo.lock.bak
+
+# Bundled large third-party Xray runtime binaries (downloaded automatically or staged locally)
+/xray/*.exe
+/xray/*.dat
+/xray/*.zip
+
+# Local workspace design skill prompt (keep out of public repo)
+/SKILL.md
+
+# User secrets, encrypted vaults, logs, and OS junk
+*.scv
+*.scv.tmp
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
