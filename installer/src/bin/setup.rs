@@ -4,8 +4,8 @@ use rust_glass::prelude::*;
 use soundcloud_installer::{
     APP_NAME, APP_VERSION, SC_DANGER, SC_ORANGE, SC_SUCCESS, apply_installer_theme,
     create_windows_shortcut, default_install_dir, desktop_shortcut_path, extract_payload,
-    load_logo_image, paint_installer_backdrop, paint_lang_switcher, register_windows_uninstall,
-    start_menu_dir, stop_running_app, window_icon,
+    load_logo_image, paint_installer_backdrop, register_windows_uninstall,
+    show_glass_close_button, show_lang_switcher, start_menu_dir, stop_running_app, window_icon,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -246,26 +246,8 @@ impl App for SetupApp {
                         Color::WHITE,
                     );
                     ui.spacer();
-                    paint_lang_switcher(ui, &mut self.ru);
-                    let close_r = ui.allocate_response(Vec2::splat(26.0), Sense::Click);
-                    if close_r.hovered {
-                        ui.ctx.set_cursor_pointer();
-                    }
-                    let mut p = ui.painter();
-                    if close_r.hovered {
-                        p.fill(close_r.rect, Corner::Capsule, SC_DANGER.alpha(0.8));
-                    }
-                    p.icon(
-                        close_r.rect.center(),
-                        13.0,
-                        Icon::Close,
-                        if close_r.hovered {
-                            Color::WHITE
-                        } else {
-                            Color::white(0.7)
-                        },
-                    );
-                    if close_r.clicked {
+                    show_lang_switcher(ui, &mut self.ru);
+                    if show_glass_close_button(ui) {
                         ui.ctx.close_window();
                     }
                 });

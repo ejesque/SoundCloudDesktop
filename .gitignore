@@ -12,6 +12,7 @@ Cargo.lock.bak
 
 # Local workspace design skill prompt (keep out of public repo)
 /SKILL.md
+/SKILL2.md
 
 # User secrets, encrypted vaults, logs, and OS junk
 *.scv

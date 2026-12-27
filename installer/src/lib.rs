@@ -72,63 +72,28 @@ pub fn window_icon() -> Option<rust_glass::WindowIcon> {
     })
 }
 
-/// Compact capsule `EN / RU` language switcher for the Setup & Uninstall headers.
-pub fn paint_lang_switcher(ui: &mut Ui, ru: &mut bool) {
-    let pill_w = 68.0;
-    let pill_h = 24.0;
-    let pill_rect = ui.allocate(vec2(pill_w, pill_h));
-    let half = pill_w * 0.5;
-    let en_rect = Rect::from_min_size(pill_rect.min, vec2(half, pill_h));
-    let ru_rect = Rect::from_min_size(vec2(pill_rect.min.x + half, pill_rect.min.y), vec2(half, pill_h));
-
-    let en_resp = ui.interact(ui.make_id("lang_en"), en_rect, Sense::Click);
-    let ru_resp = ui.interact(ui.make_id("lang_ru"), ru_rect, Sense::Click);
-    if en_resp.hovered || ru_resp.hovered {
+/// Interactive Liquid Glass `EN / RU` segmented control with cursor-draggable refractive lens.
+pub fn show_lang_switcher(ui: &mut Ui, ru: &mut bool) {
+    let mut idx = usize::from(*ru);
+    let resp = ui.add(
+        Segmented::new(&mut idx, &["EN", "RU"])
+            .scale(0.84)
+            .width(86.0)
+            .track_color(Color::rgba(0.05, 0.05, 0.07, 0.72)),
+    );
+    if resp.hovered {
         ui.ctx.set_cursor_pointer();
     }
-    if en_resp.clicked {
-        *ru = false;
+    *ru = idx == 1;
+}
+
+/// Interactive circular Liquid Glass close button (`×`) for Setup & Uninstall headers.
+pub fn show_glass_close_button(ui: &mut Ui) -> bool {
+    let resp = ui.add(Button::icon_only(Icon::Close).small());
+    if resp.hovered {
+        ui.ctx.set_cursor_pointer();
     }
-    if ru_resp.clicked {
-        *ru = true;
-    }
-
-    let style = TextStyle::new(11.5).weight(Weight::Semibold);
-    let en_layout = ui.layout_text("EN", &style);
-    let ru_layout = ui.layout_text("RU", &style);
-
-    let mut p = ui.painter();
-    p.fill(pill_rect, Corner::Capsule, Color::rgba(1.0, 1.0, 1.0, 0.06));
-    p.stroke(pill_rect, Corner::Capsule, 1.0, Color::rgba(1.0, 1.0, 1.0, 0.12));
-
-    let active_rect = if *ru { ru_rect } else { en_rect }.shrink(2.0);
-    p.fill(active_rect, Corner::Capsule, SC_ORANGE.alpha(0.92));
-
-    let en_col = if !*ru {
-        Color::WHITE
-    } else if en_resp.hovered {
-        Color::white(0.92)
-    } else {
-        Color::white(0.58)
-    };
-    let ru_col = if *ru {
-        Color::WHITE
-    } else if ru_resp.hovered {
-        Color::white(0.92)
-    } else {
-        Color::white(0.58)
-    };
-
-    p.text(
-        en_rect.center() - en_layout.size * 0.5,
-        &en_layout,
-        en_col,
-    );
-    p.text(
-        ru_rect.center() - ru_layout.size * 0.5,
-        &ru_layout,
-        ru_col,
-    );
+    resp.clicked
 }
 
 pub fn apply_installer_theme(ctx: &mut Context) {

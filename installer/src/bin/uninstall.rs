@@ -3,7 +3,8 @@
 use rust_glass::prelude::*;
 use soundcloud_installer::{
     APP_NAME, APP_VERSION, SC_DANGER, SC_ORANGE, SC_SUCCESS, apply_installer_theme,
-    load_logo_image, paint_installer_backdrop, paint_lang_switcher, perform_uninstall, window_icon,
+    load_logo_image, paint_installer_backdrop, perform_uninstall, show_glass_close_button,
+    show_lang_switcher, window_icon,
 };
 use std::path::PathBuf;
 
@@ -76,22 +77,8 @@ impl App for UninstallApp {
                     );
                     ui.styled_text(&title, TextStyle::new(17.0).weight(Weight::Semibold), Color::WHITE);
                     ui.spacer();
-                    paint_lang_switcher(ui, &mut self.ru);
-                    let close_r = ui.allocate_response(Vec2::splat(26.0), Sense::Click);
-                    if close_r.hovered {
-                        ui.ctx.set_cursor_pointer();
-                    }
-                    let mut p = ui.painter();
-                    if close_r.hovered {
-                        p.fill(close_r.rect, Corner::Capsule, SC_DANGER.alpha(0.8));
-                    }
-                    p.icon(
-                        close_r.rect.center(),
-                        13.0,
-                        Icon::Close,
-                        if close_r.hovered { Color::WHITE } else { Color::white(0.7) },
-                    );
-                    if close_r.clicked {
+                    show_lang_switcher(ui, &mut self.ru);
+                    if show_glass_close_button(ui) {
                         ui.ctx.close_window();
                     }
                 });
