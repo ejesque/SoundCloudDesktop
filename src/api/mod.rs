@@ -341,6 +341,7 @@ impl SoundCloudClient {
     }
 
     /// Official SoundCloud OAuth 2.1 PKCE helper for developer-registered apps.
+    #[allow(dead_code)]
     pub fn generate_pkce_pair() -> (String, String) {
         let mut bytes = [0u8; 32];
         rand::rng().fill(&mut bytes);
@@ -350,6 +351,7 @@ impl SoundCloudClient {
         (verifier, challenge)
     }
 
+    #[allow(dead_code)]
     pub fn build_official_oauth_url(
         oauth_client_id: &str,
         redirect_uri: &str,
@@ -367,6 +369,7 @@ impl SoundCloudClient {
         Ok(url.to_string())
     }
 
+    #[allow(dead_code)]
     pub async fn exchange_official_oauth_code_full(
         &self,
         oauth_client_id: &str,

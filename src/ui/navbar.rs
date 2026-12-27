@@ -265,9 +265,9 @@ pub fn show_navbar(
                         )));
                     }
                 } else {
-                    // Native rust-glass Liquid Glass prominent Sign-In button (1-click browser auth!)
+                    // Native rust-glass Liquid Glass prominent Sign-In button (opens in-app SoundCloud sign-in!)
                     let label = if browser_auth_active {
-                        i18n.t("Ожидание...", "Waiting...")
+                        i18n.t("Вход...", "Signing in...")
                     } else {
                         i18n.t("Войти", "Sign in")
                     };
@@ -276,9 +276,10 @@ pub fn show_navbar(
                         ui.ctx.set_cursor_pointer();
                     }
                     if sign_resp.clicked {
-                        actions.push(AppAction::Navigate(Route::Settings));
-                        if !browser_auth_active {
-                            actions.push(AppAction::StartBrowserSignIn);
+                        if browser_auth_active {
+                            actions.push(AppAction::FocusInAppSignIn);
+                        } else {
+                            actions.push(AppAction::StartInAppSignIn);
                         }
                     }
                 }

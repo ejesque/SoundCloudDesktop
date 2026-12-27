@@ -9,7 +9,7 @@ pub mod waveform;
 use crate::api::SoundCloudClient;
 use crate::assets::{Assets, Icon as AppIcon};
 use crate::audio::{AudioEngine, PlaybackStatus};
-use crate::auth::{BrowserAuthEvent, BrowserAuthSession};
+use crate::auth::{AuthEvent, InAppAuthSession};
 use crate::config::{AppConfig, Language, ThemeMode};
 use crate::discord_rpc::DiscordRpcHandle;
 use crate::i18n::{I18n, format_relative_time};
@@ -153,9 +153,8 @@ pub struct SoundCloudApp {
     subtab_spring: Spring,
     search_input: String,
     focus_search_requested: bool,
-    token_input: String,
-    browser_auth: Option<BrowserAuthSession>,
-    browser_auth_status: Option<String>,
+    in_app_auth: Option<InAppAuthSession>,
+    in_app_auth_status: Option<String>,
     vpn_sub_input: String,
     vpn_fetching_sub: bool,
     any_text_focused_prev: bool,
@@ -265,9 +264,8 @@ impl SoundCloudApp {
             waker: None,
             applied_theme: config.theme,
             applied_smooth_animations: config.smooth_animations,
-            token_input: config.oauth_token.clone(),
-            browser_auth: None,
-            browser_auth_status: None,
+            in_app_auth: None,
+            in_app_auth_status: None,
             vpn_sub_input: config.vpn.subscription_url.clone(),
             vpn_fetching_sub: false,
             any_text_focused_prev: false,
@@ -640,9 +638,9 @@ impl SoundCloudApp {
         }
     }
 
-    fn poll_browser_auth(&mut self, ctx: &mut Context) {
+    fn poll_in_app_auth(&mut self, ctx: &mut Context) {
         let mut events = Vec::new();
-        if let Some(ref session) = self.browser_auth {
+        if let Some(ref session) = self.in_app_auth {
             while let Some(ev) = session.try_recv() {
                 events.push(ev);
             }
@@ -654,34 +652,18 @@ impl SoundCloudApp {
         let mut clear_session = false;
         for ev in events {
             match ev {
-                BrowserAuthEvent::Started {
-                    is_official_oauth, ..
-                } => {
-                    self.browser_auth_status = Some(
-                        if is_official_oauth {
-                            i18n.t(
-                                "Ожидание подтверждения SoundCloud OAuth в браузере...",
-                                "Waiting for SoundCloud OAuth approval in browser...",
-                            )
-                        } else {
-                            i18n.t(
-                                "Браузер открыт — завершите вход в SoundCloud...",
-                                "Browser opened — finish signing in to SoundCloud...",
-                            )
-                        }
+                AuthEvent::Opened => {
+                    self.in_app_auth_status = Some(
+                        i18n.t(
+                            "Окно входа SoundCloud открыто — завершите вход...",
+                            "SoundCloud sign-in window is open — finish signing in...",
+                        )
                         .to_string(),
                     );
                 }
-                BrowserAuthEvent::ExchangingCode => {
-                    self.browser_auth_status = Some(
-                        i18n.t("Получение токена сессии...", "Exchanging authorization code...")
-                            .to_string(),
-                    );
-                }
-                BrowserAuthEvent::Succeeded { oauth_token, .. } => {
+                AuthEvent::Succeeded { oauth_token } => {
                     clear_session = true;
                     self.config.oauth_token = oauth_token.clone();
-                    self.token_input = oauth_token.clone();
                     self.config.save();
                     self.client.set_oauth_token(oauth_token);
                     self.images.on_network_changed();
@@ -689,15 +671,15 @@ impl SoundCloudApp {
                     self.spawn_load_home();
                     crate::auth::bring_app_window_to_foreground();
                 }
-                BrowserAuthEvent::Cancelled => {
+                AuthEvent::Cancelled => {
                     clear_session = true;
                     self.push_toast(
                         ctx,
-                        i18n.t("Вход через браузер отменён", "Browser sign-in cancelled"),
+                        i18n.t("Вход отменён", "Sign-in cancelled"),
                         false,
                     );
                 }
-                BrowserAuthEvent::Failed(err) => {
+                AuthEvent::Failed(err) => {
                     clear_session = true;
                     self.push_toast(
                         ctx,
@@ -712,8 +694,8 @@ impl SoundCloudApp {
             }
         }
         if clear_session {
-            self.browser_auth = None;
-            self.browser_auth_status = None;
+            self.in_app_auth = None;
+            self.in_app_auth_status = None;
         }
         ctx.request_repaint();
     }
@@ -1662,65 +1644,54 @@ impl SoundCloudApp {
                         });
                     }
                 }
-                AppAction::SignInWithToken(token) => {
-                    self.config.oauth_token = token.clone();
-                    self.config.save();
-                    self.client.set_oauth_token(token);
-                    self.images.on_network_changed();
-                    self.spawn_load_me();
-                    self.spawn_load_home();
-                }
-                AppAction::StartBrowserSignIn => {
-                    if let Some(prev) = self.browser_auth.take() {
-                        prev.cancel();
-                    }
-                    match BrowserAuthSession::start_browser_login(
-                        self.client.clone(),
-                        self.rt.clone(),
-                        self.config.language,
-                        &self.config.oauth_client_id,
-                        &self.config.oauth_client_secret,
-                        self.waker.clone(),
-                    ) {
-                        Ok(session) => {
-                            self.browser_auth_status = Some(
-                                i18n.t(
-                                    "Браузер открыт — завершите вход в SoundCloud...",
-                                    "Browser opened — finish signing in to SoundCloud...",
-                                )
-                                .to_string(),
-                            );
-                            self.browser_auth = Some(session);
-                        }
-                        Err(e) => {
-                            self.push_toast(ctx, e.to_string(), true);
+                AppAction::StartInAppSignIn => {
+                    if let Some(ref existing) = self.in_app_auth {
+                        existing.focus();
+                    } else {
+                        let socks = self.vpn.active_socks_url();
+                        match InAppAuthSession::start(
+                            self.config.language,
+                            &self.config.proxy,
+                            socks.as_deref(),
+                            self.waker.clone(),
+                        ) {
+                            Ok(session) => {
+                                self.in_app_auth_status = Some(
+                                    i18n.t(
+                                        "Открытие окна входа SoundCloud...",
+                                        "Opening SoundCloud sign-in window...",
+                                    )
+                                    .to_string(),
+                                );
+                                self.in_app_auth = Some(session);
+                            }
+                            Err(e) => {
+                                self.push_toast(ctx, e.to_string(), true);
+                            }
                         }
                     }
                 }
-                AppAction::ReopenBrowserSignIn => {
-                    if let Some(ref session) = self.browser_auth {
-                        if let Err(e) = session.open_in_browser() {
-                            self.push_toast(ctx, e.to_string(), true);
-                        }
+                AppAction::FocusInAppSignIn => {
+                    if let Some(ref session) = self.in_app_auth {
+                        session.focus();
                     }
                 }
-                AppAction::CancelBrowserSignIn => {
-                    if let Some(session) = self.browser_auth.take() {
+                AppAction::CancelInAppSignIn => {
+                    if let Some(session) = self.in_app_auth.take() {
                         session.cancel();
                     }
-                    self.browser_auth_status = None;
+                    self.in_app_auth_status = None;
                 }
                 AppAction::ShowTrackUnavailable { track, reason } => {
                     self.unavailable_tracks.insert(track.id, reason.clone());
                     self.unavailable_notice = Some((track, reason));
                 }
                 AppAction::SignOut => {
-                    if let Some(session) = self.browser_auth.take() {
+                    if let Some(session) = self.in_app_auth.take() {
                         session.cancel();
                     }
-                    self.browser_auth_status = None;
+                    self.in_app_auth_status = None;
                     self.config.oauth_token.clear();
-                    self.token_input.clear();
                     self.config.save();
                     self.client.set_oauth_token(String::new());
                     self.me = None;
@@ -2558,7 +2529,7 @@ impl SoundCloudApp {
 impl Drop for SoundCloudApp {
     fn drop(&mut self) {
         self.audio.stop();
-        if let Some(auth) = self.browser_auth.take() {
+        if let Some(auth) = self.in_app_auth.take() {
             auth.cancel();
         }
         self.discord.shutdown();
@@ -2613,9 +2584,9 @@ impl rust_glass::App for SoundCloudApp {
             apply_glass_theme(ctx, self.config.theme, self.config.smooth_animations);
         }
 
-        // 2. Poll async API results, browser auth loopback session, & GPU image uploads
+        // 2. Poll async API results, in-app sign-in dialog, & GPU image uploads
         self.poll_async_events(ctx);
-        self.poll_browser_auth(ctx);
+        self.poll_in_app_auth(ctx);
         self.images.poll_uploads(ctx);
 
         // 3. Poll audio playback state
@@ -3068,9 +3039,8 @@ impl rust_glass::App for SoundCloudApp {
                                     ui,
                                     &mut self.settings,
                                     &mut self.config,
-                                    &mut self.token_input,
-                                    self.browser_auth.is_some(),
-                                    self.browser_auth_status.as_deref(),
+                                    self.in_app_auth.is_some(),
+                                    self.in_app_auth_status.as_deref(),
                                     &mut self.vpn_sub_input,
                                     self.vpn_fetching_sub,
                                     &vpn_status,
@@ -3099,7 +3069,7 @@ impl rust_glass::App for SoundCloudApp {
             &mut self.search_input,
             &mut self.focus_search_requested,
             self.me.as_ref(),
-            self.browser_auth.is_some(),
+            self.in_app_auth.is_some(),
             self.notifications.len(),
             &self.update_state,
             &pal,
@@ -3412,7 +3382,7 @@ impl rust_glass::App for SoundCloudApp {
             || matches!(self.update_state, UpdateState::Downloading { .. })
         {
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.browser_auth.is_some() {
+        } else if self.in_app_auth.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }

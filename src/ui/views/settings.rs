@@ -69,8 +69,6 @@ pub struct SettingsState {
     pub edit_vpn_url: String,
     pub edit_vpn_raw: String,
     pub xray_version: Option<String>,
-    /// Secondary expandable toggle for power users who want to paste `oauth_token` manually.
-    pub show_manual_token_input: bool,
 }
 
 impl SettingsState {
@@ -89,9 +87,8 @@ pub fn show_settings_view(
     ui: &mut Ui,
     state: &mut SettingsState,
     config: &mut AppConfig,
-    token_input: &mut String,
-    browser_auth_active: bool,
-    browser_auth_status: Option<&str>,
+    in_app_auth_active: bool,
+    in_app_auth_status: Option<&str>,
     vpn_sub_input: &mut String,
     vpn_fetching_sub: bool,
     vpn_status: &VpnStatus,
@@ -260,32 +257,32 @@ pub fn show_settings_view(
             });
             ui.space(10.0);
         } else {
-            // Human-friendly 1-click Browser Sign-In card
+            // Native in-app SoundCloud Sign-In card (ZERO local web server, ZERO manual cookie copy!)
             ui.glass_panel(glass_card_material(pal.is_dark), |ui| {
                 ui.spacing = 10.0;
-                if browser_auth_active {
+                if in_app_auth_active {
                     let bw = ui.available_width();
                     let row_r = ui.allocate(vec2(bw, 36.0));
-                    ui.row_in_rect("browser_auth_wait", row_r, |ui| {
+                    ui.row_in_rect("inapp_auth_wait", row_r, |ui| {
                         ui.spacing = 12.0;
                         ui.spinner();
-                        let status = browser_auth_status.unwrap_or_else(|| {
+                        let status = in_app_auth_status.unwrap_or_else(|| {
                             i18n.t(
-                                "Ожидание завершения входа в браузере...",
-                                "Waiting for browser sign-in to complete...",
+                                "Окно входа SoundCloud открыто...",
+                                "SoundCloud sign-in window is open...",
                             )
                         });
                         static_text(
                             ui,
                             status,
-                            style_body_bold().truncate((bw - 280.0).max(160.0)),
+                            style_body_bold().truncate((bw - 260.0).max(160.0)),
                             pal.text_primary,
                         );
                         ui.spacer();
                         if action_button(
                             ui,
                             assets,
-                            i18n.t("Открыть снова", "Re-open"),
+                            i18n.t("Показать окно", "Focus window"),
                             Some(AppIcon::ExternalLink),
                             false,
                             false,
@@ -294,7 +291,7 @@ pub fn show_settings_view(
                         )
                         .clicked
                         {
-                            actions.push(AppAction::ReopenBrowserSignIn);
+                            actions.push(AppAction::FocusInAppSignIn);
                         }
                         if action_button(
                             ui,
@@ -308,14 +305,14 @@ pub fn show_settings_view(
                         )
                         .clicked
                         {
-                            actions.push(AppAction::CancelBrowserSignIn);
+                            actions.push(AppAction::CancelInAppSignIn);
                         }
                     });
                 } else {
                     ui.styled_text(
                         i18n.t(
-                            "Войдите через официальную страницу SoundCloud в вашем браузере — приложение автоматически сохранит сессию, разблокирует ленту, лайки и треки Go+.",
-                            "Sign in via the official SoundCloud page in your browser — the app automatically saves your session and unlocks your feed, likes, and Go+ tracks.",
+                            "Войдите в свой аккаунт SoundCloud прямо внутри приложения — сессия автоматически сохранится в зашифрованном хранилище Windows DPAPI и разблокирует ленту, лайки и треки Go+.",
+                            "Sign in to your SoundCloud account directly inside the app — your session is saved automatically into the Windows DPAPI encrypted vault, unlocking your feed, likes, and Go+ tracks.",
                         ),
                         style_body(),
                         pal.text_secondary,
@@ -325,7 +322,7 @@ pub fn show_settings_view(
                         if action_button(
                             ui,
                             assets,
-                            i18n.t("Войти через браузер", "Sign in with browser"),
+                            i18n.t("Войти в SoundCloud", "Sign in to SoundCloud"),
                             Some(AppIcon::User),
                             true,
                             false,
@@ -334,97 +331,12 @@ pub fn show_settings_view(
                         )
                         .clicked
                         {
-                            actions.push(AppAction::StartBrowserSignIn);
+                            actions.push(AppAction::StartInAppSignIn);
                         }
                     });
                 }
             });
             ui.space(8.0);
-        }
-
-        // Expandable secondary toggle for power users: manual oauth_token input
-        ui.horizontal(|ui| {
-            ui.spacing = 10.0;
-            let toggle_lbl = if state.show_manual_token_input {
-                i18n.t(
-                    "Скрыть ручной ввод oauth_token",
-                    "Hide manual oauth_token input",
-                )
-            } else {
-                i18n.t("Ввести oauth_token вручную", "Enter oauth_token manually")
-            };
-            if clickable_text(
-                ui,
-                toggle_lbl,
-                style_small_bold(),
-                pal.text_secondary,
-                Some(SC_ORANGE),
-                true,
-            )
-            .clicked
-            {
-                state.show_manual_token_input = !state.show_manual_token_input;
-            }
-        });
-
-        if state.show_manual_token_input {
-            ui.space(6.0);
-            ui.styled_text(
-                i18n.t(
-                    "Скопируйте cookie oauth_token с soundcloud.com (F12 -> Application -> Cookies -> soundcloud.com). Поддерживается вставка по ПКМ и Ctrl+V.",
-                    "Copy the oauth_token cookie from soundcloud.com (F12 -> Application -> Cookies -> soundcloud.com). Right-click Paste and Ctrl+V are supported.",
-                ),
-                style_small(),
-                pal.text_muted,
-            );
-            ui.space(4.0);
-            ui.horizontal(|ui| {
-                ui.spacing = 10.0;
-                let tok_resp = text_field(
-                    ui,
-                    token_input,
-                    "oauth_token",
-                    360.0,
-                    true,
-                    i18n,
-                    any_text_focused,
-                );
-                let wf_id = tok_resp.id.with("wf");
-                let was_focused: bool = ui.ctx.get(wf_id);
-                ui.ctx.set(wf_id, tok_resp.focused);
-                let enter_submit = was_focused && ui.ctx.input.key_once(Key::Enter);
-
-                let sign_in_clicked = action_button(
-                    ui,
-                    assets,
-                    i18n.t("Войти", "Sign in"),
-                    Some(AppIcon::Check),
-                    true,
-                    false,
-                    !token_input.trim().is_empty(),
-                    pal,
-                )
-                .clicked;
-
-                if sign_in_clicked || enter_submit {
-                    let tok = crate::auth::clean_oauth_token(token_input);
-                    if !tok.is_empty() {
-                        *token_input = tok.clone();
-                        actions.push(AppAction::SignInWithToken(tok));
-                    }
-                }
-
-                if subtle_icon_action(
-                    ui,
-                    assets,
-                    AppIcon::ExternalLink,
-                    i18n.t("Открыть soundcloud.com", "Open soundcloud.com"),
-                    false,
-                    pal,
-                ) {
-                    actions.push(AppAction::OpenExternalUrl("https://soundcloud.com".into()));
-                }
-            });
         }
 
         ui.space(8.0);

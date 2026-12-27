@@ -1,265 +1,157 @@
-//! Pure-Rust local loopback browser sign-in flow for SoundCloudDesktop.
+//! Native in-app SoundCloud sign-in window for SoundCloudDesktop.
 //!
-//! Supports two 100% legitimate authentication flows without touching browser profile files
-//! or bypassing any security controls:
-//! 1. **Official SoundCloud OAuth 2.1 PKCE** (`https://secure.soundcloud.com/authorize` ->
-//!    local `http://127.0.0.1:<port>/callback` -> `https://secure.soundcloud.com/oauth/token`)
-//!    when official developer app credentials (`oauth_client_id` + `oauth_client_secret`) are
-//!    configured.
-//! 2. **Guided 1-Click Browser Sign-In** (`http://127.0.0.1:<port>/login`): opens a crisp
-//!    local dark-glass page that launches official `https://soundcloud.com/signin`, lets the user
-//!    authorize and return straight to SoundCloudDesktop with one click, validates CSRF `state`,
-//!    delivers the cleaned `oauth_token` via channel, and brings the app window to the foreground.
+//! Opens an isolated, transient native Win32 dialog hosting official `https://soundcloud.com/signin`
+//! via Microsoft Edge WebView2 (`webview2-com` + official `windows` crate):
+//! - Zero local HTTP server (`127.0.0.1`) and zero manual cookie/token copying.
+//! - Automatically routes through the app's active Xray VLESS SOCKS5 or custom proxy when enabled.
+//! - Reads the official `oauth_token` cookie via `ICoreWebView2CookieManager::GetCookies` the moment
+//!   SoundCloud completes authentication, closes the dialog immediately, deletes the temporary
+//!   WebView2 user-data directory so no unencrypted browser session remains on disk, and focuses
+//!   the main SoundCloudDesktop window.
 
-#![allow(dead_code)]
-
-use crate::api::SoundCloudClient;
-use crate::config::Language;
+use crate::config::{Language, ProxyConfig};
 use anyhow::{Context, Result};
-use base64::Engine as _;
-use crossbeam_channel::{Receiver, Sender, unbounded};
-use rand::Rng as _;
+use crossbeam_channel::{Receiver, unbounded};
 use rust_glass::Waker;
-use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
-use tokio::runtime::Handle;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
-const SESSION_TIMEOUT: Duration = Duration::from_secs(600);
-const MAX_HTTP_REQUEST_BYTES: usize = 32 * 1024;
+pub const SOUNDCLOUD_SIGNIN_URL: &str = "https://soundcloud.com/signin";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AuthMode {
-    /// Official SoundCloud OAuth 2.1 PKCE flow (`secure.soundcloud.com/authorize`).
-    OfficialOAuthPkce {
-        oauth_client_id: String,
-        oauth_client_secret: String,
-        /// Optional fixed port matching the registered redirect URI (0 = ephemeral free port).
-        callback_port: u16,
-    },
-    /// Human-friendly guided local browser sign-in page (`http://127.0.0.1:<port>/login`).
-    GuidedBrowser,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BrowserAuthEvent {
-    /// Loopback server is listening and ready; browser opened (or can be reopened) at `launch_url`.
-    Started {
-        launch_url: String,
-        callback_url: String,
-        is_official_oauth: bool,
-    },
-    /// OAuth 2.1 authorization code received from SoundCloud; exchanging for access token.
-    ExchangingCode,
-    /// Sign-in succeeded and produced a clean `oauth_token` ready for `SoundCloudClient::set_oauth_token`.
-    Succeeded {
-        oauth_token: String,
-        refresh_token: Option<String>,
-    },
-    /// User cancelled browser sign-in.
+pub enum AuthEvent {
+    /// Sign-in dialog opened and is displaying `https://soundcloud.com/signin`.
+    Opened,
+    /// SoundCloud issued a valid `oauth_token` session cookie; dialog is closing automatically.
+    Succeeded { oauth_token: String },
+    /// User closed or cancelled the sign-in window before signing in.
     Cancelled,
-    /// Sign-in failed or timed out.
+    /// Native WebView2 sign-in window failed to initialize.
     Failed(String),
 }
 
-/// Active local loopback browser sign-in session.
+/// Active native in-app SoundCloud sign-in window session.
 ///
-/// Dropping `BrowserAuthSession` cleanly cancels and shuts down its loopback HTTP listener.
-pub struct BrowserAuthSession {
-    launch_url: String,
-    callback_url: String,
-    port: u16,
-    state: String,
-    is_official_oauth: bool,
-    rx: Receiver<BrowserAuthEvent>,
-    cancel_flag: Arc<AtomicBool>,
+/// Runs on a dedicated Win32 STA thread so it never blocks or conflicts with the main
+/// `rust-glass` GPU window. Dropping the session closes the sign-in window cleanly.
+pub struct InAppAuthSession {
+    rx: Receiver<AuthEvent>,
+    hwnd_raw: Arc<AtomicIsize>,
 }
 
-impl BrowserAuthSession {
-    /// Starts a 1-click browser sign-in session and opens the user's default browser.
-    ///
-    /// Automatically uses official SoundCloud OAuth 2.1 PKCE if both `oauth_client_id` and
-    /// `oauth_client_secret` are non-empty; otherwise launches the guided local loopback sign-in
-    /// flow (`http://127.0.0.1:<port>/login`).
-    pub fn start_browser_login(
-        client: SoundCloudClient,
-        rt: Handle,
+impl InAppAuthSession {
+    /// Opens the in-app SoundCloud sign-in window pointing directly to `https://soundcloud.com/signin`.
+    pub fn start(
         lang: Language,
-        oauth_client_id: &str,
-        oauth_client_secret: &str,
+        proxy: &ProxyConfig,
+        active_socks_url: Option<&str>,
         waker: Option<Waker>,
     ) -> Result<Self> {
-        let mode = if !oauth_client_id.trim().is_empty() && !oauth_client_secret.trim().is_empty() {
-            AuthMode::OfficialOAuthPkce {
-                oauth_client_id: oauth_client_id.trim().to_string(),
-                oauth_client_secret: oauth_client_secret.trim().to_string(),
-                callback_port: 0,
-            }
-        } else {
-            AuthMode::GuidedBrowser
-        };
-        Self::start_with_mode(client, rt, lang, mode, waker, true)
-    }
-
-    /// Starts a browser sign-in session with an explicit `AuthMode` and optional browser auto-open
-    /// (`open_browser = false` is useful for automated tests or custom launchers).
-    pub fn start_with_mode(
-        client: SoundCloudClient,
-        rt: Handle,
-        lang: Language,
-        mode: AuthMode,
-        waker: Option<Waker>,
-        open_browser: bool,
-    ) -> Result<Self> {
-        let bind_port = match &mode {
-            AuthMode::OfficialOAuthPkce { callback_port, .. } => *callback_port,
-            AuthMode::GuidedBrowser => 0,
-        };
-
-        let listener = TcpListener::bind(("127.0.0.1", bind_port))
-            .with_context(|| format!("Failed to bind local auth loopback port {}", bind_port))?;
-        let port = listener.local_addr()?.port();
-        listener
-            .set_nonblocking(true)
-            .context("Failed to configure non-blocking auth listener")?;
-
-        let state = generate_random_state();
         let (tx, rx) = unbounded();
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let hwnd_raw = Arc::new(AtomicIsize::new(0));
+        let proxy_arg = resolve_webview_proxy_arg(proxy, active_socks_url);
 
-        let (launch_url, callback_url, is_official_oauth, pkce_ctx) = match mode {
-            AuthMode::OfficialOAuthPkce {
-                oauth_client_id,
-                oauth_client_secret,
-                ..
-            } => {
-                let (verifier, challenge) = SoundCloudClient::generate_pkce_pair();
-                let cb = format!("http://127.0.0.1:{}/callback", port);
-                let auth_url = SoundCloudClient::build_official_oauth_url(
-                    &oauth_client_id,
-                    &cb,
-                    &challenge,
-                    &state,
-                )?;
-                (
-                    auth_url,
-                    cb,
-                    true,
-                    Some(PkceContext {
-                        client_id: oauth_client_id,
-                        client_secret: oauth_client_secret,
-                        code_verifier: verifier,
-                    }),
-                )
-            }
-            AuthMode::GuidedBrowser => {
-                let login = format!("http://127.0.0.1:{}/login?state={}", port, state);
-                let cb = format!("http://127.0.0.1:{}/complete", port);
-                (login, cb, false, None)
-            }
-        };
-
-        let _ = tx.send(BrowserAuthEvent::Started {
-            launch_url: launch_url.clone(),
-            callback_url: callback_url.clone(),
-            is_official_oauth,
-        });
-        wake(&waker);
-
-        if open_browser {
-            let _ = open::that(&launch_url);
+        #[cfg(windows)]
+        {
+            let hwnd_for_thread = hwnd_raw.clone();
+            std::thread::Builder::new()
+                .name("sc-inapp-signin".to_string())
+                .spawn(move || {
+                    win_impl::run_signin_window(lang, proxy_arg, hwnd_for_thread, tx, waker);
+                })
+                .context("Failed to spawn in-app sign-in window thread")?;
         }
 
-        let thread_state = state.clone();
-        let thread_cb = callback_url.clone();
-        let thread_cancel = cancel_flag.clone();
-        std::thread::Builder::new()
-            .name("sc-browser-auth".to_string())
-            .spawn(move || {
-                run_loopback_server(
-                    listener,
-                    thread_state,
-                    thread_cb,
-                    lang,
-                    pkce_ctx,
-                    client,
-                    rt,
-                    tx,
-                    waker,
-                    thread_cancel,
-                );
-            })
-            .context("Failed to spawn browser auth loopback thread")?;
+        #[cfg(not(windows))]
+        {
+            let _ = (lang, proxy_arg);
+            let _ = tx.send(AuthEvent::Failed(
+                "In-app sign-in window is currently supported on Windows only".to_string(),
+            ));
+            wake(&waker);
+        }
 
-        Ok(Self {
-            launch_url,
-            callback_url,
-            port,
-            state,
-            is_official_oauth,
-            rx,
-            cancel_flag,
-        })
+        Ok(Self { rx, hwnd_raw })
     }
 
-    pub fn launch_url(&self) -> &str {
-        &self.launch_url
-    }
-
-    pub fn callback_url(&self) -> &str {
-        &self.callback_url
-    }
-
-    pub fn port(&self) -> u16 {
-        self.port
-    }
-
-    pub fn state(&self) -> &str {
-        &self.state
-    }
-
-    pub fn is_official_oauth(&self) -> bool {
-        self.is_official_oauth
-    }
-
-    /// Re-opens the sign-in page in the default system browser.
-    pub fn open_in_browser(&self) -> Result<()> {
-        open::that(&self.launch_url).context("Failed to open system browser for sign-in")
+    /// Brings the open sign-in window to the foreground.
+    pub fn focus(&self) {
+        #[cfg(windows)]
+        {
+            let raw = self.hwnd_raw.load(Ordering::SeqCst);
+            if raw != 0 {
+                win_impl::focus_hwnd(raw);
+            }
+        }
     }
 
     /// Non-blocking poll for the UI frame loop.
-    pub fn try_recv(&self) -> Option<BrowserAuthEvent> {
+    pub fn try_recv(&self) -> Option<AuthEvent> {
         self.rx.try_recv().ok()
     }
 
-    pub fn receiver(&self) -> &Receiver<BrowserAuthEvent> {
-        &self.rx
-    }
-
-    /// Cancels the active sign-in session and terminates its loopback listener cleanly.
+    /// Closes the sign-in window cleanly if it is still open.
     pub fn cancel(&self) {
-        self.cancel_flag.store(true, Ordering::SeqCst);
-        // Wake any pending listener poll immediately
-        let _ = TcpStream::connect_timeout(
-            &format!("127.0.0.1:{}", self.port).parse().unwrap(),
-            Duration::from_millis(80),
-        );
+        #[cfg(windows)]
+        {
+            let raw = self.hwnd_raw.load(Ordering::SeqCst);
+            if raw != 0 {
+                win_impl::close_hwnd(raw);
+            }
+        }
     }
 }
 
-impl Drop for BrowserAuthSession {
+impl Drop for InAppAuthSession {
     fn drop(&mut self) {
         self.cancel();
     }
 }
 
-/// Cleans pasted/submitted SoundCloud OAuth tokens (strips `OAuth `, `Bearer `, `oauth_token=`,
+/// Computes the Chromium/WebView2 `--proxy-server` / `--no-proxy-server` argument matching the
+/// app's active Xray SOCKS5 or custom proxy configuration.
+pub fn resolve_webview_proxy_arg(
+    proxy: &ProxyConfig,
+    active_socks_url: Option<&str>,
+) -> Option<String> {
+    if let Some(socks) = active_socks_url {
+        let trimmed = socks.trim();
+        if !trimmed.is_empty() {
+            let normalized = normalize_chromium_proxy_url(trimmed);
+            return Some(format!("--proxy-server={}", normalized));
+        }
+    }
+    let custom = proxy.custom_proxy_url.trim();
+    if !custom.is_empty() {
+        let normalized = normalize_chromium_proxy_url(custom);
+        return Some(format!("--proxy-server={}", normalized));
+    }
+    if !proxy.use_system_proxy {
+        return Some("--no-proxy-server".to_string());
+    }
+    None
+}
+
+fn normalize_chromium_proxy_url(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("socks5h://") {
+        format!("socks5://{}", rest)
+    } else if let Some(rest) = raw.strip_prefix("socks4a://") {
+        format!("socks4://{}", rest)
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Cleans SoundCloud OAuth cookie/token strings (strips `OAuth `, `Bearer `, `oauth_token=`,
 /// surrounding quotes, trailing semicolons, and whitespace).
 pub fn clean_oauth_token(raw: &str) -> String {
-    let mut s = raw.trim();
+    let mut s = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == ';')
+        .trim();
+    if let Some((first, _)) = s.split_once(';') {
+        s = first.trim();
+    }
     if let Some(rest) = s.strip_prefix("oauth_token=") {
         s = rest.trim();
     }
@@ -272,504 +164,9 @@ pub fn clean_oauth_token(raw: &str) -> String {
         s = rest.trim();
     }
     s = s.trim_matches(|c| c == '"' || c == '\'' || c == ';').trim();
-    // If the user pasted a whole cookie line like `oauth_token=2-298...; sc_anonymous_id=...`,
-    // keep only the token before the first semicolon or whitespace.
-    if let Some((first, _)) = s.split_once(';') {
-        s = first.trim();
-    }
-    s.chars().filter(|c| !c.is_control() && !c.is_whitespace()).collect()
-}
-
-/// Brings this desktop application's main window to the foreground after browser sign-in completes.
-#[cfg(windows)]
-pub fn bring_app_window_to_foreground() {
-    type Hwnd = *mut std::ffi::c_void;
-    type Bool = i32;
-    type Dword = u32;
-    type Lparam = isize;
-
-    const SW_RESTORE: i32 = 9;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentProcessId() -> Dword;
-    }
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn EnumWindows(
-            cb: unsafe extern "system" fn(Hwnd, Lparam) -> Bool,
-            lparam: Lparam,
-        ) -> Bool;
-        fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut Dword) -> Dword;
-        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
-        fn IsIconic(hwnd: Hwnd) -> Bool;
-        fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> Bool;
-        fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
-        fn BringWindowToTop(hwnd: Hwnd) -> Bool;
-    }
-
-    struct SearchState {
-        pid: Dword,
-        found: Hwnd,
-    }
-
-    unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: Lparam) -> Bool {
-        let st = unsafe { &mut *(lparam as *mut SearchState) };
-        let mut win_pid: Dword = 0;
-        unsafe {
-            GetWindowThreadProcessId(hwnd, &mut win_pid);
-            if win_pid == st.pid && IsWindowVisible(hwnd) != 0 {
-                st.found = hwnd;
-                return 0; // stop enumeration
-            }
-        }
-        1
-    }
-
-    unsafe {
-        let mut st = SearchState {
-            pid: GetCurrentProcessId(),
-            found: std::ptr::null_mut(),
-        };
-        EnumWindows(enum_proc, (&mut st as *mut SearchState) as Lparam);
-        if !st.found.is_null() {
-            if IsIconic(st.found) != 0 {
-                ShowWindow(st.found, SW_RESTORE);
-            }
-            BringWindowToTop(st.found);
-            SetForegroundWindow(st.found);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-pub fn bring_app_window_to_foreground() {}
-
-// =============================================================================
-// Internal Loopback HTTP Server Implementation
-// =============================================================================
-
-struct PkceContext {
-    client_id: String,
-    client_secret: String,
-    code_verifier: String,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_loopback_server(
-    listener: TcpListener,
-    expected_state: String,
-    callback_url: String,
-    lang: Language,
-    pkce: Option<PkceContext>,
-    client: SoundCloudClient,
-    rt: Handle,
-    tx: Sender<BrowserAuthEvent>,
-    waker: Option<Waker>,
-    cancel_flag: Arc<AtomicBool>,
-) {
-    let deadline = Instant::now() + SESSION_TIMEOUT;
-
-    while !cancel_flag.load(Ordering::SeqCst) {
-        if Instant::now() >= deadline {
-            let _ = tx.send(BrowserAuthEvent::Failed(
-                if lang == Language::Ru {
-                    "Время ожидания входа через браузер истекло (10 мин)".to_string()
-                } else {
-                    "Browser sign-in timed out after 10 minutes".to_string()
-                },
-            ));
-            wake(&waker);
-            return;
-        }
-
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                if cancel_flag.load(Ordering::SeqCst) {
-                    return;
-                }
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
-                let Some(req) = read_http_request(&mut stream) else {
-                    continue;
-                };
-
-                let finished = handle_http_request(
-                    &mut stream,
-                    &req,
-                    &expected_state,
-                    &callback_url,
-                    lang,
-                    pkce.as_ref(),
-                    &client,
-                    &rt,
-                    &tx,
-                    &waker,
-                );
-                if finished {
-                    return;
-                }
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(45));
-            }
-            Err(e) => {
-                let _ = tx.send(BrowserAuthEvent::Failed(format!(
-                    "Local auth server error: {}",
-                    e
-                )));
-                wake(&waker);
-                return;
-            }
-        }
-    }
-}
-
-struct ParsedHttpRequest {
-    method: String,
-    path: String,
-    query: HashMap<String, String>,
-    body: String,
-}
-
-fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
-    let mut buf = Vec::with_capacity(2048);
-    let mut chunk = [0u8; 1024];
-    let mut header_end: Option<usize> = None;
-    let mut content_length: usize = 0;
-
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if header_end.is_none() {
-                    if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
-                        let end = pos + 4;
-                        header_end = Some(end);
-                        let headers_str = String::from_utf8_lossy(&buf[..pos]);
-                        for line in headers_str.lines().skip(1) {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("content-length") {
-                                    content_length = v.trim().parse().unwrap_or(0);
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(end) = header_end {
-                    if buf.len() >= end + content_length {
-                        break;
-                    }
-                }
-                if buf.len() >= MAX_HTTP_REQUEST_BYTES {
-                    break;
-                }
-            }
-            Err(ref e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                break;
-            }
-            Err(_) => return None,
-        }
-    }
-
-    let head_end = header_end?;
-    let head = String::from_utf8_lossy(&buf[..head_end - 4]);
-    let request_line = head.lines().next()?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next()?.to_uppercase();
-    let target = parts.next()?;
-
-    let (path, query_str) = match target.split_once('?') {
-        Some((p, q)) => (p.to_string(), q),
-        None => (target.to_string(), ""),
-    };
-    let query = parse_form_urlencoded(query_str);
-    let body_bytes = &buf[head_end..buf.len().min(head_end + content_length)];
-    let body = String::from_utf8_lossy(body_bytes).to_string();
-
-    Some(ParsedHttpRequest {
-        method,
-        path,
-        query,
-        body,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_http_request(
-    stream: &mut TcpStream,
-    req: &ParsedHttpRequest,
-    expected_state: &str,
-    callback_url: &str,
-    lang: Language,
-    pkce: Option<&PkceContext>,
-    client: &SoundCloudClient,
-    rt: &Handle,
-    tx: &Sender<BrowserAuthEvent>,
-    waker: &Option<Waker>,
-) -> bool {
-    match (req.method.as_str(), req.path.as_str()) {
-        // Guided browser sign-in landing page
-        ("GET", "/login") | ("GET", "/") => {
-            let html = render_guided_login_html(lang, expected_state);
-            write_http_html(stream, "200 OK", &html);
-            false
-        }
-
-        // Official SoundCloud OAuth 2.1 PKCE callback
-        ("GET", "/callback") => {
-            let got_state = req.query.get("state").map(|s| s.as_str()).unwrap_or("");
-            if got_state != expected_state {
-                let html = render_result_html(
-                    lang,
-                    false,
-                    if lang == Language::Ru {
-                        "Неверный параметр безопасности (state). Повторите вход из приложения."
-                    } else {
-                        "Security state mismatch. Please restart sign-in from SoundCloudDesktop."
-                    },
-                );
-                write_http_html(stream, "400 Bad Request", &html);
-                let _ = tx.send(BrowserAuthEvent::Failed(
-                    "OAuth state mismatch on callback".to_string(),
-                ));
-                wake(waker);
-                return true;
-            }
-
-            if let Some(err) = req.query.get("error") {
-                let desc = req
-                    .query
-                    .get("error_description")
-                    .cloned()
-                    .unwrap_or_else(|| err.clone());
-                let html = render_result_html(lang, false, &desc);
-                write_http_html(stream, "400 Bad Request", &html);
-                let _ = tx.send(BrowserAuthEvent::Failed(desc));
-                wake(waker);
-                return true;
-            }
-
-            let Some(code) = req.query.get("code").filter(|c| !c.trim().is_empty()) else {
-                let html = render_result_html(
-                    lang,
-                    false,
-                    if lang == Language::Ru {
-                        "SoundCloud не вернул код авторизации."
-                    } else {
-                        "Missing authorization code in callback."
-                    },
-                );
-                write_http_html(stream, "400 Bad Request", &html);
-                let _ = tx.send(BrowserAuthEvent::Failed(
-                    "Missing authorization code".to_string(),
-                ));
-                wake(waker);
-                return true;
-            };
-
-            let Some(pkce_ctx) = pkce else {
-                write_http_html(
-                    stream,
-                    "400 Bad Request",
-                    &render_result_html(lang, false, "PKCE context not active"),
-                );
-                return true;
-            };
-
-            let _ = tx.send(BrowserAuthEvent::ExchangingCode);
-            wake(waker);
-
-            let exchange_res = rt.block_on(client.exchange_official_oauth_code_full(
-                &pkce_ctx.client_id,
-                &pkce_ctx.client_secret,
-                callback_url,
-                &pkce_ctx.code_verifier,
-                code,
-            ));
-
-            match exchange_res {
-                Ok(tok) => {
-                    let clean = clean_oauth_token(&tok.access_token);
-                    let html = render_result_html(
-                        lang,
-                        true,
-                        if lang == Language::Ru {
-                            "Вход выполнен! Возвращаемся в SoundCloudDesktop..."
-                        } else {
-                            "Signed in! Returning to SoundCloudDesktop..."
-                        },
-                    );
-                    write_http_html(stream, "200 OK", &html);
-                    let _ = tx.send(BrowserAuthEvent::Succeeded {
-                        oauth_token: clean,
-                        refresh_token: tok.refresh_token,
-                    });
-                    wake(waker);
-                    bring_app_window_to_foreground();
-                    true
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    let html = render_result_html(lang, false, &msg);
-                    write_http_html(stream, "502 Bad Gateway", &html);
-                    let _ = tx.send(BrowserAuthEvent::Failed(msg));
-                    wake(waker);
-                    true
-                }
-            }
-        }
-
-        // Guided browser completion (POST form/JSON or GET query)
-        ("POST", "/complete") | ("GET", "/complete") => {
-            let params = if req.method == "POST" {
-                parse_body_params(&req.body)
-            } else {
-                req.query.clone()
-            };
-
-            let got_state = params
-                .get("state")
-                .or_else(|| req.query.get("state"))
-                .map(|s| s.as_str())
-                .unwrap_or("");
-            if got_state != expected_state {
-                let html = render_result_html(
-                    lang,
-                    false,
-                    if lang == Language::Ru {
-                        "Недействительная сессия входа. Нажмите «Войти через браузер» ещё раз."
-                    } else {
-                        "Invalid sign-in session state. Please click Sign in via Browser again."
-                    },
-                );
-                write_http_html(stream, "403 Forbidden", &html);
-                return false;
-            }
-
-            let raw_tok = params
-                .get("oauth_token")
-                .or_else(|| params.get("token"))
-                .map(|s| s.as_str())
-                .unwrap_or("");
-            let cleaned = clean_oauth_token(raw_tok);
-            if cleaned.len() < 8 {
-                let html = render_guided_login_html_with_error(
-                    lang,
-                    expected_state,
-                    if lang == Language::Ru {
-                        "Токен выглядит пустым или слишком коротким. Скопируйте значение cookie oauth_token со страницы soundcloud.com."
-                    } else {
-                        "Token looks empty or too short. Copy the oauth_token cookie value from soundcloud.com."
-                    },
-                );
-                write_http_html(stream, "400 Bad Request", &html);
-                return false;
-            }
-
-            let html = render_result_html(
-                lang,
-                true,
-                if lang == Language::Ru {
-                    "Готово! Возвращаемся в SoundCloudDesktop. Эту вкладку можно закрыть."
-                } else {
-                    "Authorized! Returning to SoundCloudDesktop. You can close this tab."
-                },
-            );
-            write_http_html(stream, "200 OK", &html);
-            let _ = tx.send(BrowserAuthEvent::Succeeded {
-                oauth_token: cleaned,
-                refresh_token: None,
-            });
-            wake(waker);
-            bring_app_window_to_foreground();
-            true
-        }
-
-        // User clicked Cancel in browser
-        ("POST", "/cancel") | ("GET", "/cancel") => {
-            let html = render_result_html(
-                lang,
-                false,
-                if lang == Language::Ru {
-                    "Вход отменён. Вы можете закрыть эту вкладку."
-                } else {
-                    "Sign-in cancelled. You can close this tab."
-                },
-            );
-            write_http_html(stream, "200 OK", &html);
-            let _ = tx.send(BrowserAuthEvent::Cancelled);
-            wake(waker);
-            true
-        }
-
-        // Ignore browser favicon/health requests without terminating session
-        ("GET", "/favicon.ico") => {
-            let _ = stream.write_all(
-                b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-            );
-            false
-        }
-
-        _ => {
-            let _ = stream.write_all(
-                b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 9\r\n\r\nNot Found",
-            );
-            false
-        }
-    }
-}
-
-fn write_http_html(stream: &mut TcpStream, status: &str, html: &str) {
-    let bytes = html.as_bytes();
-    let header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
-        status,
-        bytes.len()
-    );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(bytes);
-    let _ = stream.flush();
-}
-
-fn parse_body_params(body: &str) -> HashMap<String, String> {
-    let trimmed = body.trim();
-    if trimmed.starts_with('{') {
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            return map
-                .into_iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
-                .collect();
-        }
-    }
-    parse_form_urlencoded(trimmed)
-}
-
-fn parse_form_urlencoded(input: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for (k, v) in url::form_urlencoded::parse(input.as_bytes()) {
-        map.insert(k.into_owned(), v.into_owned());
-    }
-    map
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn generate_random_state() -> String {
-    let mut bytes = [0u8; 20];
-    rand::rng().fill(&mut bytes);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    s.chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect()
 }
 
 fn wake(waker: &Option<Waker>) {
@@ -778,403 +175,653 @@ fn wake(waker: &Option<Waker>) {
     }
 }
 
-fn html_escape(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+/// Brings this desktop application's main window to the foreground after sign-in completes.
+#[cfg(windows)]
+pub fn bring_app_window_to_foreground() {
+    win_impl::bring_main_app_to_foreground();
 }
 
-fn render_guided_login_html(lang: Language, state: &str) -> String {
-    render_guided_login_html_with_error(lang, state, "")
-}
+#[cfg(not(windows))]
+pub fn bring_app_window_to_foreground() {}
 
-fn render_guided_login_html_with_error(lang: Language, state: &str, error_msg: &str) -> String {
-    let is_ru = lang == Language::Ru;
-    let title = if is_ru {
-        "Вход в SoundCloudDesktop"
-    } else {
-        "Sign in to SoundCloudDesktop"
+#[cfg(windows)]
+mod win_impl {
+    use super::{AuthEvent, SOUNDCLOUD_SIGNIN_URL, clean_oauth_token, wake};
+    use crate::config::Language;
+    use crossbeam_channel::Sender;
+    use rand::Rng as _;
+    use rust_glass::Waker;
+    use std::cell::{Cell, RefCell};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_COLOR, CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2_2,
+        ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2EnvironmentOptions,
     };
-    let subtitle = if is_ru {
-        "Войдите на официальном soundcloud.com и вернитесь в приложение одним нажатием."
-    } else {
-        "Sign in on official soundcloud.com and return straight to SoundCloudDesktop."
+    use webview2_com::{
+        CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+        CreateCoreWebView2EnvironmentCompletedHandler, GetCookiesCompletedHandler,
+        NavigationCompletedEventHandler, take_pwstr,
     };
-    let step1_title = if is_ru {
-        "1. Войдите в аккаунт на официальном soundcloud.com"
-    } else {
-        "1. Sign in on official soundcloud.com"
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use windows::Win32::Graphics::Gdi::CreateSolidBrush;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
+        DispatchMessageW, EnumWindows, GetClientRect, GetMessageW, GetSystemMetrics,
+        GetWindowThreadProcessId, IDC_ARROW, IsIconic, IsWindowVisible, KillTimer, LoadCursorW,
+        LoadIconW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
+        SW_RESTORE, SW_SHOW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, WM_CLOSE,
+        WM_DESTROY, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
+        WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
     };
-    let open_sc_btn = if is_ru {
-        "Открыть soundcloud.com"
-    } else {
-        "Open soundcloud.com Sign-In"
-    };
-    let step2_title = if is_ru {
-        "2. Вставьте oauth_token и завершите вход"
-    } else {
-        "2. Paste your oauth_token to finish"
-    };
-    let step2_hint = if is_ru {
-        "На вкладке soundcloud.com нажмите F12 → Application (Приложение) → Cookies → https://soundcloud.com → скопируйте значение oauth_token."
-    } else {
-        "On the soundcloud.com tab, press F12 → Application → Cookies → https://soundcloud.com → copy the oauth_token value."
-    };
-    let submit_btn = if is_ru {
-        "Авторизовать и вернуться в SoundCloudDesktop"
-    } else {
-        "Authorize & Return to SoundCloudDesktop"
-    };
-    let cancel_btn = if is_ru { "Отмена" } else { "Cancel" };
-    let error_html = if error_msg.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "<div class=\"err\">{}</div>",
-            html_escape(error_msg)
-        )
-    };
+    use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 
-    format!(
-        r#"<!doctype html>
-<html lang="{lang_code}">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title}</title>
-<style>
-  :root {{ color-scheme: dark; }}
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: radial-gradient(circle at 20% 10%, #2a1409 0%, #0b0b0d 55%, #050507 100%);
-    color: #f5f5f7; padding: 24px;
-  }}
-  .card {{
-    width: 100%; max-width: 520px; border-radius: 22px; padding: 30px 28px;
-    background: rgba(24, 24, 28, 0.78); backdrop-filter: blur(24px);
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
-  }}
-  .brand {{ display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }}
-  .dot {{ width: 14px; height: 14px; border-radius: 50%; background: #ff5500; box-shadow: 0 0 18px #ff5500; }}
-  h1 {{ margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }}
-  .sub {{ margin: 0 0 22px; color: #a1a1aa; font-size: 14px; line-height: 1.5; }}
-  .step {{
-    padding: 16px; border-radius: 14px; background: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.07); margin-bottom: 14px;
-  }}
-  .step-title {{ font-weight: 600; font-size: 14px; margin: 0 0 10px; }}
-  .hint {{ color: #a1a1aa; font-size: 12.5px; line-height: 1.5; margin: 0 0 12px; }}
-  .btn {{
-    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-    width: 100%; padding: 12px 18px; border-radius: 999px; border: 0; cursor: pointer;
-    font-size: 14px; font-weight: 600; text-decoration: none; transition: transform .12s, background .15s;
-  }}
-  .btn-primary {{ background: #ff5500; color: #fff; }}
-  .btn-primary:hover {{ background: #ff6a1f; }}
-  .btn-primary:active {{ transform: scale(0.99); }}
-  .btn-ghost {{
-    background: transparent; color: #a1a1aa; margin-top: 8px; padding: 9px 14px; font-size: 13px;
-  }}
-  .btn-ghost:hover {{ color: #f5f5f7; }}
-  input[type=password], input[type=text] {{
-    width: 100%; padding: 11px 14px; border-radius: 12px; margin-bottom: 12px;
-    border: 1px solid rgba(255, 255, 255, 0.14); background: rgba(0, 0, 0, 0.35);
-    color: #fff; font-size: 14px; outline: none;
-  }}
-  input:focus {{ border-color: #ff5500; }}
-  .err {{
-    margin-bottom: 14px; padding: 11px 14px; border-radius: 12px;
-    background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.35);
-    color: #fca5a5; font-size: 13px;
-  }}
-</style>
-</head>
-<body>
-  <div class="card">
-    <div class="brand"><div class="dot"></div><h1>{title}</h1></div>
-    <p class="sub">{subtitle}</p>
-    {error_html}
-    <div class="step">
-      <div class="step-title">{step1_title}</div>
-      <a class="btn btn-primary" href="https://soundcloud.com/signin" target="_blank" rel="noopener noreferrer">{open_sc_btn}</a>
-    </div>
-    <div class="step">
-      <div class="step-title">{step2_title}</div>
-      <p class="hint">{step2_hint}</p>
-      <form method="POST" action="/complete">
-        <input type="hidden" name="state" value="{state_esc}">
-        <input type="password" name="oauth_token" placeholder="oauth_token (e.g. 2-298423-...)" autocomplete="off" required autofocus>
-        <button class="btn btn-primary" type="submit">{submit_btn}</button>
-      </form>
-    </div>
-    <form method="POST" action="/cancel">
-      <button class="btn btn-ghost" type="submit">{cancel_btn}</button>
-    </form>
-  </div>
-</body>
-</html>"#,
-        lang_code = if is_ru { "ru" } else { "en" },
-        title = html_escape(title),
-        subtitle = html_escape(subtitle),
-        error_html = error_html,
-        step1_title = html_escape(step1_title),
-        open_sc_btn = html_escape(open_sc_btn),
-        step2_title = html_escape(step2_title),
-        step2_hint = html_escape(step2_hint),
-        state_esc = html_escape(state),
-        submit_btn = html_escape(submit_btn),
-        cancel_btn = html_escape(cancel_btn),
-    )
-}
+    const TIMER_POLL_COOKIE: usize = 1;
+    const POLL_INTERVAL_MS: u32 = 500;
+    const CLASS_NAME: PCWSTR = w!("SoundCloudDesktopAuthDialog");
 
-fn render_result_html(lang: Language, success: bool, message: &str) -> String {
-    let is_ru = lang == Language::Ru;
-    let heading = if success {
-        if is_ru { "Авторизация завершена" } else { "Authorized" }
-    } else if is_ru {
-        "Вход не завершён"
-    } else {
-        "Sign-in not completed"
-    };
-    let accent = if success { "#22c55e" } else { "#ef4444" };
-    format!(
-        r#"<!doctype html>
-<html lang="{lang_code}">
-<head>
-<meta charset="utf-8">
-<title>{heading} — SoundCloudDesktop</title>
-<style>
-  body {{
-    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: #0a0a0c; color: #f5f5f7; padding: 24px;
-  }}
-  .box {{
-    max-width: 440px; text-align: center; padding: 32px 28px; border-radius: 22px;
-    background: rgba(24, 24, 28, 0.85); border: 1px solid rgba(255, 255, 255, 0.10);
-  }}
-  .badge {{
-    width: 48px; height: 48px; margin: 0 auto 14px; border-radius: 50%;
-    background: {accent}; display: flex; align-items: center; justify-content: center;
-    font-size: 22px; font-weight: 700; color: #fff;
-  }}
-  h1 {{ margin: 0 0 8px; font-size: 20px; }}
-  p {{ margin: 0; color: #a1a1aa; font-size: 14px; line-height: 1.5; }}
-</style>
-</head>
-<body>
-  <div class="box">
-    <div class="badge">{icon}</div>
-    <h1>{heading}</h1>
-    <p>{msg}</p>
-  </div>
-</body>
-</html>"#,
-        lang_code = if is_ru { "ru" } else { "en" },
-        heading = html_escape(heading),
-        accent = accent,
-        icon = if success { "✓" } else { "!" },
-        msg = html_escape(message),
-    )
+    struct ThreadAuthState {
+        hwnd: HWND,
+        controller: Option<ICoreWebView2Controller>,
+        webview2: Option<ICoreWebView2_2>,
+        poll_in_flight: Cell<bool>,
+        finished: Cell<bool>,
+        succeeded: Cell<bool>,
+        tx: Sender<AuthEvent>,
+        waker: Option<Waker>,
+    }
+
+    thread_local! {
+        static AUTH_STATE: RefCell<Option<ThreadAuthState>> = const { RefCell::new(None) };
+    }
+
+    pub fn focus_hwnd(raw: isize) {
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    pub fn close_hwnd(raw: isize) {
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    pub fn bring_main_app_to_foreground() {
+        struct Search {
+            pid: u32,
+            found: HWND,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let st = unsafe { &mut *(lparam.0 as *mut Search) };
+            let mut win_pid: u32 = 0;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+                if win_pid == st.pid && IsWindowVisible(hwnd).as_bool() {
+                    st.found = hwnd;
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+
+        unsafe {
+            let mut st = Search {
+                pid: GetCurrentProcessId(),
+                found: HWND(std::ptr::null_mut()),
+            };
+            let _ = EnumWindows(Some(enum_proc), LPARAM((&mut st as *mut Search) as isize));
+            if !st.found.0.is_null() {
+                if IsIconic(st.found).as_bool() {
+                    let _ = ShowWindow(st.found, SW_RESTORE);
+                }
+                let _ = BringWindowToTop(st.found);
+                let _ = SetForegroundWindow(st.found);
+            }
+        }
+    }
+
+    pub fn run_signin_window(
+        lang: Language,
+        proxy_arg: Option<String>,
+        hwnd_slot: Arc<AtomicIsize>,
+        tx: Sender<AuthEvent>,
+        waker: Option<Waker>,
+    ) {
+        let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if com_init.is_err() {
+            let _ = tx.send(AuthEvent::Failed(format!(
+                "COM initialization failed: {:?}",
+                com_init
+            )));
+            wake(&waker);
+            return;
+        }
+
+        let user_data_dir = create_temp_auth_dir();
+        let res = run_window_loop(
+            lang,
+            proxy_arg,
+            &user_data_dir,
+            hwnd_slot.clone(),
+            tx.clone(),
+            waker.clone(),
+        );
+        hwnd_slot.store(0, Ordering::SeqCst);
+
+        let mut was_finished = false;
+        let mut was_succeeded = false;
+        AUTH_STATE.with(|cell| {
+            if let Some(mut st) = cell.borrow_mut().take() {
+                was_finished = st.finished.get();
+                was_succeeded = st.succeeded.get();
+                if let Some(ctrl) = st.controller.take() {
+                    unsafe {
+                        let _ = ctrl.Close();
+                    }
+                }
+                st.webview2 = None;
+            }
+        });
+
+        unsafe {
+            CoUninitialize();
+        }
+
+        if let Err(err_msg) = res {
+            if !was_finished {
+                let _ = tx.send(AuthEvent::Failed(err_msg));
+                wake(&waker);
+            }
+        } else if !was_finished {
+            let _ = tx.send(AuthEvent::Cancelled);
+            wake(&waker);
+        }
+
+        if was_succeeded {
+            bring_main_app_to_foreground();
+        }
+
+        // Wipe the temporary WebView2 profile folder cleanly so zero unencrypted session cookies
+        // remain on disk — only our hardware-bound DPAPI vault (`config.scv`) stores the token.
+        cleanup_temp_auth_dir(&user_data_dir);
+    }
+
+    fn run_window_loop(
+        lang: Language,
+        proxy_arg: Option<String>,
+        user_data_dir: &PathBuf,
+        hwnd_slot: Arc<AtomicIsize>,
+        tx: Sender<AuthEvent>,
+        waker: Option<Waker>,
+    ) -> Result<(), String> {
+        unsafe {
+            let hinstance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+            let bg_brush = CreateSolidBrush(COLORREF(0x000F_0B0B)); // #0B0B0F dark OLED background
+            let app_icon = LoadIconW(Some(hinstance.into()), PCWSTR(1 as *const u16)).ok();
+
+            let wc = WNDCLASSW {
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                hInstance: hinstance.into(),
+                hIcon: app_icon.unwrap_or_default(),
+                hbrBackground: bg_brush,
+                lpszClassName: CLASS_NAME,
+                lpfnWndProc: Some(wnd_proc),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+
+            let win_w = 520;
+            let win_h = 700;
+            let scr_w = GetSystemMetrics(SM_CXSCREEN);
+            let scr_h = GetSystemMetrics(SM_CYSCREEN);
+            let x = if scr_w > win_w {
+                (scr_w - win_w) / 2
+            } else {
+                CW_USEDEFAULT
+            };
+            let y = if scr_h > win_h {
+                (scr_h - win_h) / 2
+            } else {
+                CW_USEDEFAULT
+            };
+
+            let title = if lang == Language::Ru {
+                HSTRING::from("Вход в SoundCloud — SoundCloudDesktop")
+            } else {
+                HSTRING::from("Sign in to SoundCloud — SoundCloudDesktop")
+            };
+
+            let style = WS_OVERLAPPED
+                | WS_CAPTION
+                | WS_SYSMENU
+                | WS_MINIMIZEBOX
+                | WS_THICKFRAME
+                | WS_CLIPCHILDREN
+                | WS_VISIBLE;
+
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                CLASS_NAME,
+                &title,
+                style,
+                x,
+                y,
+                win_w,
+                win_h,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .map_err(|e| format!("Failed to create sign-in window: {}", e))?;
+
+            let dark_mode: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark_mode as *const i32) as *const std::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            hwnd_slot.store(hwnd.0 as isize, Ordering::SeqCst);
+
+            AUTH_STATE.with(|cell| {
+                *cell.borrow_mut() = Some(ThreadAuthState {
+                    hwnd,
+                    controller: None,
+                    webview2: None,
+                    poll_in_flight: Cell::new(false),
+                    finished: Cell::new(false),
+                    succeeded: Cell::new(false),
+                    tx: tx.clone(),
+                    waker: waker.clone(),
+                });
+            });
+
+            let opts = CoreWebView2EnvironmentOptions::default();
+            opts.set_language(if lang == Language::Ru { "ru" } else { "en-US" }.to_string());
+            if let Some(arg) = proxy_arg {
+                opts.set_additional_browser_arguments(arg);
+            }
+            let opts_iface: ICoreWebView2EnvironmentOptions = opts.into();
+            let udf = HSTRING::from(user_data_dir.as_os_str());
+
+            let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+                move |env_res, env_opt| {
+                    if let Err(e) = env_res {
+                        fail_and_close(
+                            hwnd,
+                            format!(
+                                "Microsoft Edge WebView2 Runtime is required for in-app sign-in: {}",
+                                e
+                            ),
+                        );
+                        return Ok(());
+                    }
+                    let Some(env) = env_opt else {
+                        fail_and_close(hwnd, "WebView2 environment returned None".to_string());
+                        return Ok(());
+                    };
+
+                    let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(
+                        Box::new(move |ctrl_res, ctrl_opt| {
+                            if let Err(e) = ctrl_res {
+                                fail_and_close(
+                                    hwnd,
+                                    format!("WebView2 controller creation failed: {}", e),
+                                );
+                                return Ok(());
+                            }
+                            let Some(controller) = ctrl_opt else {
+                                fail_and_close(hwnd, "WebView2 controller returned None".to_string());
+                                return Ok(());
+                            };
+
+                            if let Ok(ctrl2) = controller.cast::<ICoreWebView2Controller2>() {
+                                let _ = ctrl2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                                    A: 255,
+                                    R: 11,
+                                    G: 11,
+                                    B: 15,
+                                });
+                            }
+
+                            let mut rc = RECT::default();
+                            let _ = GetClientRect(hwnd, &mut rc);
+                            let _ = controller.SetBounds(rc);
+                            let _ = controller.SetIsVisible(true);
+
+                            let Ok(webview) = controller.CoreWebView2() else {
+                                fail_and_close(hwnd, "Failed to access ICoreWebView2".to_string());
+                                return Ok(());
+                            };
+                            let Ok(webview2) = webview.cast::<ICoreWebView2_2>() else {
+                                fail_and_close(
+                                    hwnd,
+                                    "WebView2 runtime does not support CookieManager".to_string(),
+                                );
+                                return Ok(());
+                            };
+
+                            // Trigger an immediate cookie check whenever navigation completes
+                            let nav_handler = NavigationCompletedEventHandler::create(Box::new(
+                                move |_wv, _args| {
+                                    trigger_cookie_poll();
+                                    Ok(())
+                                },
+                            ));
+                            let mut nav_token: i64 = 0;
+                            let _ = webview.add_NavigationCompleted(&nav_handler, &mut nav_token);
+
+                            let signin_url = HSTRING::from(SOUNDCLOUD_SIGNIN_URL);
+                            let _ = webview.Navigate(&signin_url);
+
+                            AUTH_STATE.with(|cell| {
+                                if let Some(ref mut st) = *cell.borrow_mut() {
+                                    st.controller = Some(controller);
+                                    st.webview2 = Some(webview2);
+                                    let _ = st.tx.send(AuthEvent::Opened);
+                                    wake(&st.waker);
+                                }
+                            });
+
+                            let _ = SetTimer(Some(hwnd), TIMER_POLL_COOKIE, POLL_INTERVAL_MS, None);
+                            Ok(())
+                        }),
+                    );
+
+                    if let Err(e) = env.CreateCoreWebView2Controller(hwnd, &ctrl_handler) {
+                        fail_and_close(hwnd, format!("CreateCoreWebView2Controller failed: {}", e));
+                    }
+                    Ok(())
+                },
+            ));
+
+            if let Err(e) = CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                &udf,
+                &opts_iface,
+                &env_handler,
+            ) {
+                let _ = DestroyWindow(hwnd);
+                return Err(format!(
+                    "Failed to start WebView2 sign-in dialog (install Microsoft Edge WebView2 Runtime): {}",
+                    e
+                ));
+            }
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            Ok(())
+        }
+    }
+
+    fn fail_and_close(hwnd: HWND, msg: String) {
+        AUTH_STATE.with(|cell| {
+            if let Some(ref st) = *cell.borrow() {
+                if !st.finished.replace(true) {
+                    let _ = st.tx.send(AuthEvent::Failed(msg));
+                    wake(&st.waker);
+                }
+            }
+        });
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn trigger_cookie_poll() {
+        let maybe_cm_and_hwnd = AUTH_STATE.with(|cell| {
+            let borrow = cell.borrow();
+            let st = borrow.as_ref()?;
+            if st.finished.get() || st.poll_in_flight.get() {
+                return None;
+            }
+            let wv2 = st.webview2.as_ref()?;
+            let cm = unsafe { wv2.CookieManager().ok()? };
+            st.poll_in_flight.set(true);
+            Some((cm, st.hwnd))
+        });
+
+        let Some((cookie_manager, hwnd)) = maybe_cm_and_hwnd else {
+            return;
+        };
+
+        let uri = HSTRING::from("https://soundcloud.com");
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |res, list_opt| {
+            let mut found_token: Option<String> = None;
+            if res.is_ok() {
+                if let Some(list) = list_opt {
+                    let mut count: u32 = 0;
+                    if unsafe { list.Count(&mut count) }.is_ok() {
+                        for i in 0..count {
+                            if let Ok(cookie) = unsafe { list.GetValueAtIndex(i) } {
+                                let mut name_ptr = PWSTR::null();
+                                let mut val_ptr = PWSTR::null();
+                                if unsafe { cookie.Name(&mut name_ptr) }.is_ok()
+                                    && unsafe { cookie.Value(&mut val_ptr) }.is_ok()
+                                {
+                                    let name = take_pwstr(name_ptr);
+                                    let value = take_pwstr(val_ptr);
+                                    if name == "oauth_token" {
+                                        let cleaned = clean_oauth_token(&value);
+                                        if cleaned.len() >= 16 {
+                                            found_token = Some(cleaned);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut should_close = false;
+            AUTH_STATE.with(|cell| {
+                if let Some(ref st) = *cell.borrow() {
+                    st.poll_in_flight.set(false);
+                    if let Some(tok) = found_token {
+                        if !st.finished.replace(true) {
+                            st.succeeded.set(true);
+                            let _ = st.tx.send(AuthEvent::Succeeded { oauth_token: tok });
+                            wake(&st.waker);
+                            should_close = true;
+                        }
+                    }
+                }
+            });
+
+            if should_close {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            Ok(())
+        }));
+
+        if unsafe { cookie_manager.GetCookies(&uri, &handler) }.is_err() {
+            AUTH_STATE.with(|cell| {
+                if let Some(ref st) = *cell.borrow() {
+                    st.poll_in_flight.set(false);
+                }
+            });
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_SIZE => {
+                AUTH_STATE.with(|cell| {
+                    if let Some(ref st) = *cell.borrow() {
+                        if let Some(ref ctrl) = st.controller {
+                            let mut rc = RECT::default();
+                            unsafe {
+                                let _ = GetClientRect(hwnd, &mut rc);
+                                let _ = ctrl.SetBounds(rc);
+                            }
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                if wparam.0 == TIMER_POLL_COOKIE {
+                    trigger_cookie_poll();
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_POLL_COOKIE);
+                }
+                AUTH_STATE.with(|cell| {
+                    if let Some(ref mut st) = *cell.borrow_mut() {
+                        if let Some(ctrl) = st.controller.take() {
+                            unsafe {
+                                let _ = ctrl.Close();
+                            }
+                        }
+                        st.webview2 = None;
+                    }
+                });
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    fn create_temp_auth_dir() -> PathBuf {
+        let mut suffix = [0u8; 8];
+        rand::rng().fill(&mut suffix);
+        let hex_suffix = hex::encode(suffix);
+        let dir = std::env::temp_dir().join(format!(
+            "SoundCloudDesktop-Auth-{}-{}",
+            std::process::id(),
+            hex_suffix
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn cleanup_temp_auth_dir(dir: &PathBuf) {
+        for _ in 0..8 {
+            if !dir.exists() {
+                return;
+            }
+            if std::fs::remove_dir_all(dir).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ProxyConfig;
-
-    fn test_client() -> SoundCloudClient {
-        SoundCloudClient::new(
-            "test_cid".into(),
-            String::new(),
-            &ProxyConfig::default(),
-            None,
-        )
-        .expect("test client")
-    }
-
-    fn send_raw_http(port: u16, request: &str) -> String {
-        let mut stream =
-            TcpStream::connect(("127.0.0.1", port)).expect("connect to local auth server");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        stream.write_all(request.as_bytes()).unwrap();
-        let mut resp = String::new();
-        let _ = stream.read_to_string(&mut resp);
-        resp
-    }
 
     #[test]
     fn clean_oauth_token_strips_prefixes_quotes_and_cookie_tails() {
+        assert_eq!(clean_oauth_token("OAuth 2-298541-123456-abc"), "2-298541-123456-abc");
         assert_eq!(
-            clean_oauth_token("  OAuth 2-298423-123456-abcDEF  "),
-            "2-298423-123456-abcDEF"
+            clean_oauth_token("  \"oauth_token=2-298541-123456-abc; path=/\"  "),
+            "2-298541-123456-abc"
         );
-        assert_eq!(
-            clean_oauth_token("Bearer \"tok_99999999\""),
-            "tok_99999999"
-        );
-        assert_eq!(
-            clean_oauth_token("oauth_token=2-111111-222222; Path=/; Secure"),
-            "2-111111-222222"
-        );
+        assert_eq!(clean_oauth_token("Bearer tok_xyz"), "tok_xyz");
     }
 
     #[test]
-    fn guided_browser_login_serves_page_rejects_bad_state_and_completes() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let session = BrowserAuthSession::start_with_mode(
-            test_client(),
-            rt.handle().clone(),
-            Language::En,
-            AuthMode::GuidedBrowser,
-            None,
-            false,
-        )
-        .expect("start guided session");
+    fn resolve_webview_proxy_arg_normalizes_xray_and_custom_proxies() {
+        let mut cfg = ProxyConfig::default();
+        assert_eq!(resolve_webview_proxy_arg(&cfg, None), None);
 
-        let port = session.port();
-        assert!(port > 0);
-        assert!(!session.is_official_oauth());
-        assert!(session.launch_url().contains("/login?state="));
+        assert_eq!(
+            resolve_webview_proxy_arg(&cfg, Some("socks5h://127.0.0.1:41234")),
+            Some("--proxy-server=socks5://127.0.0.1:41234".to_string())
+        );
 
-        // Initial event is Started
-        let first = session
-            .receiver()
-            .recv_timeout(Duration::from_secs(2))
-            .expect("Started event");
-        assert!(matches!(
-            first,
-            BrowserAuthEvent::Started {
-                is_official_oauth: false,
-                ..
+        cfg.custom_proxy_url = "http://127.0.0.1:7890".to_string();
+        assert_eq!(
+            resolve_webview_proxy_arg(&cfg, None),
+            Some("--proxy-server=http://127.0.0.1:7890".to_string())
+        );
+
+        cfg.custom_proxy_url.clear();
+        cfg.use_system_proxy = false;
+        assert_eq!(
+            resolve_webview_proxy_arg(&cfg, None),
+            Some("--no-proxy-server".to_string())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn in_app_webview2_signin_window_opens_and_cancels_cleanly() {
+        let session = InAppAuthSession::start(Language::En, &ProxyConfig::default(), None, None)
+            .expect("should spawn WebView2 sign-in window");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        let mut opened = false;
+        while std::time::Instant::now() < deadline {
+            if let Some(ev) = session.try_recv() {
+                match ev {
+                    AuthEvent::Opened => {
+                        opened = true;
+                        break;
+                    }
+                    AuthEvent::Failed(err) => panic!("WebView2 sign-in failed to open: {}", err),
+                    _ => {}
+                }
             }
-        ));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(opened, "WebView2 sign-in window should emit AuthEvent::Opened");
 
-        // 1. GET /login serves our guided HTML page with the CSRF state
-        let login_resp = send_raw_http(
-            port,
-            &format!("GET /login?state={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", session.state()),
-        );
-        assert!(login_resp.starts_with("HTTP/1.1 200 OK"));
-        assert!(login_resp.contains("https://soundcloud.com/signin"));
-        assert!(login_resp.contains(session.state()));
-
-        // 2. POST /complete with WRONG state is rejected with 403 and keeps session alive
-        let bad_body = "state=wrong_state&oauth_token=2-999999-validtoken";
-        let bad_resp = send_raw_http(
-            port,
-            &format!(
-                "POST /complete HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
-                bad_body.len(),
-                bad_body
-            ),
-        );
-        assert!(bad_resp.starts_with("HTTP/1.1 403 Forbidden"));
-
-        // 3. POST /complete with VALID state completes cleanly and returns cleaned token!
-        let good_body = format!(
-            "state={}&oauth_token=OAuth%202-298423-777777-AbCdEf",
-            session.state()
-        );
-        let good_resp = send_raw_http(
-            port,
-            &format!(
-                "POST /complete HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
-                good_body.len(),
-                good_body
-            ),
-        );
-        assert!(good_resp.starts_with("HTTP/1.1 200 OK"));
-
-        let done = session
-            .receiver()
-            .recv_timeout(Duration::from_secs(2))
-            .expect("Succeeded event");
-        assert_eq!(
-            done,
-            BrowserAuthEvent::Succeeded {
-                oauth_token: "2-298423-777777-AbCdEf".to_string(),
-                refresh_token: None,
+        session.cancel();
+        let cancel_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut cancelled = false;
+        while std::time::Instant::now() < cancel_deadline {
+            if let Some(AuthEvent::Cancelled) = session.try_recv() {
+                cancelled = true;
+                break;
             }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        assert!(
+            cancelled,
+            "WebView2 sign-in window should emit AuthEvent::Cancelled on cancel()"
         );
-    }
-
-    #[test]
-    fn guided_browser_login_handles_cancel_cleanly() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let session = BrowserAuthSession::start_with_mode(
-            test_client(),
-            rt.handle().clone(),
-            Language::Ru,
-            AuthMode::GuidedBrowser,
-            None,
-            false,
-        )
-        .expect("start guided session");
-
-        let _ = session.receiver().recv_timeout(Duration::from_secs(2));
-        let resp = send_raw_http(
-            session.port(),
-            "POST /cancel HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
-        );
-        assert!(resp.starts_with("HTTP/1.1 200 OK"));
-        let ev = session
-            .receiver()
-            .recv_timeout(Duration::from_secs(2))
-            .expect("Cancelled event");
-        assert_eq!(ev, BrowserAuthEvent::Cancelled);
-    }
-
-    #[test]
-    fn official_oauth_pkce_mode_builds_secure_soundcloud_authorize_url() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let session = BrowserAuthSession::start_with_mode(
-            test_client(),
-            rt.handle().clone(),
-            Language::En,
-            AuthMode::OfficialOAuthPkce {
-                oauth_client_id: "my_dev_cid".into(),
-                oauth_client_secret: "my_dev_secret".into(),
-                callback_port: 0,
-            },
-            None,
-            false,
-        )
-        .expect("start oauth pkce session");
-
-        assert!(session.is_official_oauth());
-        assert!(session
-            .launch_url()
-            .starts_with("https://secure.soundcloud.com/authorize?"));
-        assert!(session.launch_url().contains("client_id=my_dev_cid"));
-        assert!(session
-            .launch_url()
-            .contains("code_challenge_method=S256"));
-        assert!(session.launch_url().contains(&format!("state={}", session.state())));
-        assert_eq!(
-            session.callback_url(),
-            format!("http://127.0.0.1:{}/callback", session.port())
-        );
-
-        // Callback with mismatched state fails cleanly with 400
-        let _ = session.receiver().recv_timeout(Duration::from_secs(2));
-        let resp = send_raw_http(
-            session.port(),
-            "GET /callback?code=abc&state=bad HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-        );
-        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"));
-        let ev = session
-            .receiver()
-            .recv_timeout(Duration::from_secs(2))
-            .expect("Failed event");
-        assert!(matches!(ev, BrowserAuthEvent::Failed(_)));
     }
 }

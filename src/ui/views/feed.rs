@@ -1,6 +1,6 @@
 use crate::assets::Icon as AppIcon;
 use crate::models::{StreamItem, Track};
-use crate::ui::actions::{AppAction, Route};
+use crate::ui::actions::AppAction;
 use crate::ui::components::{
     SharedUiContext, action_button, show_square_playlist_card, show_stream_track_card, static_text,
 };
@@ -78,8 +78,8 @@ pub fn show_feed_view(
                 static_text(
                     ui,
                     ctx.i18n.t(
-                        "Войдите в аккаунт SoundCloud через браузер, чтобы открыть ленту и воспроизведение треков Go+.",
-                        "Sign in to your SoundCloud account via browser to unlock your feed and Go+ track playback.",
+                        "Войдите в аккаунт SoundCloud прямо в приложении, чтобы открыть ленту и воспроизведение треков Go+.",
+                        "Sign in to your SoundCloud account directly in the app to unlock your feed and Go+ track playback.",
                     ),
                     style_body().wrap((w.min(640.0) - 44.0).max(220.0)),
                     ctx.pal.text_secondary,
@@ -88,7 +88,7 @@ pub fn show_feed_view(
                 if action_button(
                     ui,
                     ctx.assets,
-                    ctx.i18n.t("Войти через браузер", "Sign in with browser"),
+                    ctx.i18n.t("Войти в SoundCloud", "Sign in to SoundCloud"),
                     Some(AppIcon::User),
                     true,
                     false,
@@ -97,8 +97,7 @@ pub fn show_feed_view(
                 )
                 .clicked
                 {
-                    actions.push(AppAction::Navigate(Route::Settings));
-                    actions.push(AppAction::StartBrowserSignIn);
+                    actions.push(AppAction::StartInAppSignIn);
                 }
             });
         });

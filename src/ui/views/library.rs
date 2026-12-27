@@ -143,7 +143,7 @@ pub fn show_library_view(
                 if action_button(
                     ui,
                     ctx.assets,
-                    ctx.i18n.t("Войти через браузер", "Sign in with browser"),
+                    ctx.i18n.t("Войти в SoundCloud", "Sign in to SoundCloud"),
                     Some(AppIcon::User),
                     true,
                     false,
@@ -152,8 +152,7 @@ pub fn show_library_view(
                 )
                 .clicked
                 {
-                    actions.push(AppAction::Navigate(Route::Settings));
-                    actions.push(AppAction::StartBrowserSignIn);
+                    actions.push(AppAction::StartInAppSignIn);
                 }
             });
         });

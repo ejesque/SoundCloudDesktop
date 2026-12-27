@@ -4,18 +4,18 @@
 
 # SoundCloudDesktop
 
-**A pure-Rust desktop client for SoundCloud on Windows — zero WebView, zero Electron, GPU-accelerated Liquid Glass UI, lock-free WASAPI audio, Go+ HLS/AES-128 playback, hardware-bound DPAPI encryption, and built-in Xray-core proxy routing.**
+**A pure-Rust desktop client for SoundCloud on Windows — GPU-accelerated Liquid Glass UI, lock-free WASAPI audio, Go+ HLS/AES-128 playback, in-app SoundCloud sign-in, hardware-bound DPAPI encryption, and built-in Xray-core proxy routing.**
 
 [![Release](https://img.shields.io/github/v/release/ejesque/SoundCloudDesktop?color=FF5500&label=Download)](https://github.com/ejesque/SoundCloudDesktop/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-2024-black?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?logo=windows)](https://github.com/ejesque/SoundCloudDesktop/releases)
-[![Tests](https://img.shields.io/badge/Tests-61%20passing-22C55E)](#building-from-source)
+[![Tests](https://img.shields.io/badge/Tests-60%20passing-22C55E)](#building-from-source)
 
 [Installation](#installation) • [Features](#features) • [Screenshots](#screenshots) • [Security](#security-and-encryption) • [Architecture](#architecture) • [Building from source](#building-from-source) • [Shortcuts](#keyboard-shortcuts)
 
 </div>
 
-SoundCloudDesktop renders directly on the GPU via `wgpu` (Vulkan / DirectX 12) and streams audio through a lock-free `symphonia` + `cpal` (WASAPI) pipeline without embedding Chromium or a web runtime.
+SoundCloudDesktop renders its entire client interface directly on the GPU via `wgpu` (Vulkan / DirectX 12) and streams audio through a lock-free `symphonia` + `cpal` (WASAPI) pipeline — no Electron or Chromium client shell. Sign-in opens a transient Windows WebView2 dialog directly on `soundcloud.com/signin` and destroys its temporary session directory the moment authentication completes.
 
 ## Features
 
@@ -23,7 +23,7 @@ SoundCloudDesktop renders directly on the GPU via `wgpu` (Vulkan / DirectX 12) a
 - **Complete SoundCloud Experience** — Home (`/mixed-selections`, Recently Played, More of what you like, Made for you), Following Feed, Library (Overview, Likes, Playlists, Albums, Stations, Following, History), Artist Profiles with banner artwork, Search with filters, Track & Playlist pages, Activity, and a floating Next-Up queue drawer.
 - **Lock-Free Audio & Go+ Streaming** — Single-decoder continuous HLS playback (`ChannelMediaSource`), 6-second `rtrb` SPSC ring buffer, stateful stereo resampling, Go+ HQ 256k AAC priority, and native RustCrypto `AES-128-CBC` / `AES-128-CTR` decryption.
 - **Beat-Reactive OLED Backdrop** — Real-time 140 Hz low-pass bass and beat-onset detector gently animates cover-art color pools across the `#000000` OLED canvas (toggleable in Settings).
-- **1-Click Browser Sign-In** — Guided local loopback sign-in flow (`127.0.0.1:<port>`) with an optional manual `oauth_token` fallback.
+- **Direct In-App Sign-In** — Click **Sign in** to log in directly inside the app on official `soundcloud.com/signin` (email/password, Google, Apple, Facebook, and 2FA all supported) with zero manual cookie copying and no local HTTP server. Automatically routes through the app's active Xray/SOCKS5 or custom proxy.
 - **Hardware-Bound Encrypted Vault** — Account tokens and proxy configurations are encrypted with Windows DPAPI + machine hardware entropy (`config.scv`).
 - **Isolated Built-in VLESS Proxy (`Xray-core`)** — Optional VLESS subscription / `vless://` client in **Settings → Proxy** running on a random local SOCKS5 port strictly for SoundCloud traffic, **off by default**, and bound to a Windows Job Object so `xray.exe` terminates immediately on exit.
 - **Discord Rich Presence & Auto-Updater** — Direct Windows named-pipe IPC (`\\.\pipe\discord-ipc-0..9`) and automatic background update checks against GitHub Releases with a one-click **Restart to update** button.
@@ -78,6 +78,7 @@ All sensitive user data — SoundCloud `oauth_token`, VLESS subscriptions, serve
 | Hardware binding | SHA-256 entropy derived from `MachineGuid`, `HwProfileGuid`, CPU/board identifiers, and volume serial |
 | Portability protection | Copying `config.scv` to another PC or Windows user account cannot be decrypted |
 | Legacy migration | Any plaintext `config.json` is automatically migrated to `config.scv`, zero-wiped, and removed |
+| Ephemeral auth cleanup | The in-app WebView2 sign-in dialog uses an isolated temp folder that is deleted immediately on close so no plaintext cookies remain on disk |
 | Process hygiene | Decrypted buffers are zeroed before `LocalFree`; child `xray.exe` is bound to `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` |
 
 > [!IMPORTANT]
@@ -92,7 +93,7 @@ SoundCloudDesktop/
 │   ├── updater.rs            # GitHub Releases auto-updater + silent in-place restart
 │   ├── secure_store.rs       # Windows DPAPI + HWID encrypted vault (SCV1)
 │   ├── config.rs             # Vault persistence & legacy JSON auto-migration
-│   ├── auth.rs               # Loopback browser sign-in & token sanitization
+│   ├── auth.rs               # Native Windows WebView2 in-app SoundCloud sign-in dialog
 │   ├── assets.rs             # Embedded 64x64 Lucide icons, country flags & brand assets
 │   ├── image_cache.rs        # Async artwork cache & HSV cover-art palette extraction
 │   ├── discord_rpc.rs        # Windows named-pipe Discord Rich Presence IPC
@@ -119,7 +120,7 @@ SoundCloudDesktop/
 ### Test and build the client
 
 ```powershell
-# Run the full test suite (61 tests) with warnings denied
+# Run the full test suite (60 tests) with warnings denied
 $env:RUSTFLAGS = "-D warnings"
 cargo test --workspace
 

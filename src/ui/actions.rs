@@ -118,10 +118,9 @@ pub enum AppAction {
     OpenPlaylist(Playlist),
     PlayPlaylistImmediately(Playlist),
     RequestWaveform(u64, String),
-    SignInWithToken(String),
-    StartBrowserSignIn,
-    ReopenBrowserSignIn,
-    CancelBrowserSignIn,
+    StartInAppSignIn,
+    FocusInAppSignIn,
+    CancelInAppSignIn,
     SignOut,
     ShowTrackUnavailable {
         track: Track,
