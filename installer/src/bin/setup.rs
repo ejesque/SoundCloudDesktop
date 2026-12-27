@@ -236,13 +236,15 @@ impl App for SetupApp {
                         );
                     }
                     let title = if self.ru {
-                        format!("Установка {} {}", APP_NAME, APP_VERSION)
+                        format!("Установка {}", APP_NAME)
                     } else {
                         format!("{} {} Setup", APP_NAME, APP_VERSION)
                     };
                     ui.styled_text(
                         &title,
-                        TextStyle::new(18.0).weight(Weight::Semibold),
+                        TextStyle::new(17.0)
+                            .weight(Weight::Semibold)
+                            .truncate((header_r.width() - 196.0).max(160.0)),
                         Color::WHITE,
                     );
                     ui.spacer();

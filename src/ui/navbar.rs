@@ -311,16 +311,22 @@ pub fn show_navbar(
                 }
             });
 
-            // 3. Recessed Liquid Glass Search Capsule centered horizontally at `bar_rect.center().x`
-            // (clamped cleanly between `left_tabs_max_x + 16.0` and `right_controls_min_x - 16.0`)
+            // 3. Recessed Liquid Glass Search Capsule centered evenly between the left tab bar
+            //    and right controls at ALL window sizes (both windowed and maximized/fullscreen)
+            let safe_right_min_x = if right_controls_min_x > left_tabs_max_x + 40.0 {
+                right_controls_min_x
+            } else {
+                row_rect.max.x
+            };
             let search_min_x = left_tabs_max_x + 16.0;
-            let search_max_x = (right_controls_min_x - 16.0).max(search_min_x + 100.0);
+            let search_max_x = (safe_right_min_x - 16.0).max(search_min_x + 80.0);
             let avail_search_w = (search_max_x - search_min_x).max(0.0);
             let desired_search_w = (bar_rect.width() * 0.28).clamp(200.0, 360.0);
             let search_w = desired_search_w.min(avail_search_w);
             if search_w >= 80.0 {
-                let ideal_x = bar_rect.center().x - search_w * 0.5;
-                let clamped_x = ideal_x.clamp(search_min_x, (search_max_x - search_w).max(search_min_x));
+                let gap_center_x = (search_min_x + search_max_x) * 0.5;
+                let clamped_x = (gap_center_x - search_w * 0.5)
+                    .clamp(search_min_x, (search_max_x - search_w).max(search_min_x));
                 let search_box = Rect::from_min_size(
                     vec2(clamped_x, bar_rect.center().y - 17.0),
                     vec2(search_w, 34.0),

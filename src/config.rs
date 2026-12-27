@@ -357,7 +357,7 @@ impl Default for AppConfig {
             oauth_client_id: String::new(),
             oauth_client_secret: String::new(),
             theme: ThemeMode::Dark,
-            language: Language::Ru,
+            language: Language::En,
             audio_quality: AudioQuality::Auto,
             prefer_aes_hls_for_go_plus: true,
             autoplay_related: true,
