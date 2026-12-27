@@ -11,6 +11,7 @@ mod image_cache;
 mod models;
 mod secure_store;
 mod ui;
+mod updater;
 mod vpn;
 
 use crate::ui::SoundCloudApp;

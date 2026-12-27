@@ -4,7 +4,10 @@ use crate::i18n::I18n;
 use crate::image_cache::ImageCache;
 use crate::models::User;
 use crate::ui::actions::{AppAction, LibraryTab, ProfileTab, Route};
-use crate::ui::components::{icon_button_png, paint_artwork, show_glass_tab_bar};
+use crate::ui::components::{
+    action_button, icon_button_png, paint_artwork, paint_circle_spinner, show_glass_tab_bar,
+};
+use crate::updater::UpdateState;
 use crate::ui::theme::{
     BAR_SIDE_MARGIN, NAVBAR_HEIGHT, NAVBAR_TOP_MARGIN, SC_DANGER, SC_ORANGE, SC_ORANGE_HOVER,
     SoundCloudPalette, floating_bar_material, rgba8, style_body, style_body_bold,
@@ -31,6 +34,7 @@ pub fn show_navbar(
     me: Option<&User>,
     browser_auth_active: bool,
     unread_notifications: usize,
+    update_state: &UpdateState,
     pal: &SoundCloudPalette,
     i18n: I18n,
     assets: &mut Assets,
@@ -126,12 +130,79 @@ pub fn show_navbar(
                 ui.used().max.x
             });
 
-            // 4. Right cluster: Activity, Account & Settings flushed right next to the window pill
+            // 4. Right cluster: Update pill, Activity, Account & Settings flushed right next to window pill
             let mut right_controls_min_x = row_rect.max.x;
             ui.row_in_rect("navbar_right", row_rect, |ui| {
                 ui.spacing = 12.0;
                 ui.spacer();
                 right_controls_min_x = ui.next_pos().x;
+
+                match update_state {
+                    UpdateState::ReadyToInstall { .. } => {
+                        if action_button(
+                            ui,
+                            assets,
+                            i18n.t("Перезапустить и обновить", "Restart to update"),
+                            Some(AppIcon::RefreshCw),
+                            true,
+                            false,
+                            true,
+                            pal,
+                        )
+                        .clicked
+                        {
+                            actions.push(AppAction::RestartToUpdate);
+                        }
+                    }
+                    UpdateState::Downloading { progress, .. } => {
+                        let pct = (*progress * 100.0).clamp(0.0, 100.0).round() as u32;
+                        let lbl = format!("{} {}%", i18n.t("Обновление", "Updating"), pct);
+                        let layout = ui.layout_text(&lbl, &style_small_bold());
+                        let pill_resp = ui.allocate_response(
+                            vec2(layout.size.x + 36.0, 30.0),
+                            Sense::Click,
+                        );
+                        if pill_resp.hovered {
+                            ui.ctx.set_cursor_pointer();
+                        }
+                        {
+                            let mut p = ui.painter();
+                            p.fill(
+                                pill_resp.rect,
+                                Corner::Capsule,
+                                if pal.is_dark {
+                                    rgba8(255, 85, 0, 32)
+                                } else {
+                                    rgba8(255, 85, 0, 22)
+                                },
+                            );
+                            p.stroke(
+                                pill_resp.rect,
+                                Corner::Capsule,
+                                1.0,
+                                SC_ORANGE.alpha(0.45),
+                            );
+                            p.text(
+                                vec2(
+                                    pill_resp.rect.min.x + 26.0,
+                                    pill_resp.rect.center().y - layout.size.y * 0.5,
+                                ),
+                                &layout,
+                                SC_ORANGE,
+                            );
+                        }
+                        paint_circle_spinner(
+                            ui,
+                            vec2(pill_resp.rect.min.x + 14.0, pill_resp.rect.center().y),
+                            5.5,
+                            SC_ORANGE,
+                        );
+                        if pill_resp.clicked {
+                            actions.push(AppAction::Navigate(Route::Settings));
+                        }
+                    }
+                    _ => {}
+                }
 
                 if let Some(user) = me {
                     let notif_label = if unread_notifications > 0 {

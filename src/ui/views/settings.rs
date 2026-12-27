@@ -14,6 +14,7 @@ use crate::ui::theme::{
     hairline_divider, style_body, style_body_bold, style_display, style_heading, style_small,
     style_small_bold,
 };
+use crate::updater::{CURRENT_VERSION, GITHUB_RELEASES_URL, UpdateState};
 use crate::vpn::vless::format_bytes_gb;
 use crate::vpn::{VpnStatus, XrayManager};
 use rust_glass::input::Key;
@@ -97,6 +98,7 @@ pub fn show_settings_view(
     me: Option<&User>,
     active_client_id: &str,
     discord_status: &DiscordRpcStatus,
+    update_state: &UpdateState,
     pal: &SoundCloudPalette,
     i18n: I18n,
     assets: &mut Assets,
@@ -479,6 +481,158 @@ pub fn show_settings_view(
             if cid_resp.changed {
                 config.save();
             }
+        });
+
+        section_spacer(ui, pal);
+
+        // =====================================================================
+        // Application Auto-Updater (GitHub Releases)
+        // =====================================================================
+        section_heading(
+            ui,
+            pal,
+            i18n.t("Обновления приложения", "Application updates"),
+        );
+
+        ui.glass_panel(glass_card_material(pal.is_dark), |ui| {
+            ui.spacing = 10.0;
+            let card_w = ui.available_width();
+            let top_r = ui.allocate(vec2(card_w, 26.0));
+            ui.row_in_rect("updater_hdr_row", top_r, |ui| {
+                ui.spacing = 8.0;
+                static_text(
+                    ui,
+                    &format!("SoundCloudDesktop v{}", CURRENT_VERSION),
+                    style_body_bold(),
+                    pal.text_primary,
+                );
+                ui.spacer();
+                let (status_txt, status_col) = match update_state {
+                    UpdateState::Idle => (
+                        i18n.t("Автопроверка при запуске", "Checks automatically on startup")
+                            .to_string(),
+                        pal.text_muted,
+                    ),
+                    UpdateState::Checking => (
+                        i18n.t("Проверка обновлений...", "Checking for updates...").to_string(),
+                        SC_ORANGE,
+                    ),
+                    UpdateState::UpToDate => (
+                        i18n.t("Установлена последняя версия", "Up to date").to_string(),
+                        SC_SUCCESS,
+                    ),
+                    UpdateState::Downloading { version, progress } => (
+                        format!(
+                            "{} v{} — {}%",
+                            i18n.t("Загрузка", "Downloading"),
+                            version,
+                            (*progress * 100.0).clamp(0.0, 100.0).round() as u32
+                        ),
+                        SC_ORANGE,
+                    ),
+                    UpdateState::ReadyToInstall { version, .. } => (
+                        format!(
+                            "{} v{}",
+                            i18n.t("Готово к установке:", "Ready to install:"),
+                            version
+                        ),
+                        SC_SUCCESS,
+                    ),
+                    UpdateState::Error(_) => (
+                        i18n.t("Ошибка проверки", "Update check failed").to_string(),
+                        SC_DANGER,
+                    ),
+                };
+                static_text(ui, &status_txt, style_small_bold(), status_col);
+            });
+
+            if let UpdateState::Downloading { progress, .. } = update_state {
+                ui.add(ProgressBar::new(*progress).tint(SC_ORANGE));
+            } else if let UpdateState::Error(err) = update_state {
+                ui.styled_text(err, style_small(), SC_DANGER);
+            } else if let UpdateState::ReadyToInstall { version, .. } = update_state {
+                ui.styled_text(
+                    &format!(
+                        "{} v{}. {}",
+                        i18n.t("Скачано обновление", "Downloaded update"),
+                        version,
+                        i18n.t(
+                            "Нажмите кнопку ниже — клиент обновится и перезапустится автоматически.",
+                            "Click below to apply the update silently and relaunch automatically."
+                        )
+                    ),
+                    style_small(),
+                    pal.text_secondary,
+                );
+            }
+
+            ui.horizontal(|ui| {
+                ui.spacing = 12.0;
+                match update_state {
+                    UpdateState::ReadyToInstall { release_url, .. } => {
+                        if action_button(
+                            ui,
+                            assets,
+                            i18n.t("Перезапустить для обновления", "Restart to update"),
+                            Some(AppIcon::RefreshCw),
+                            true,
+                            false,
+                            true,
+                            pal,
+                        )
+                        .clicked
+                        {
+                            actions.push(AppAction::RestartToUpdate);
+                        }
+                        if subtle_icon_action(
+                            ui,
+                            assets,
+                            AppIcon::ExternalLink,
+                            i18n.t("Список изменений", "Release notes"),
+                            false,
+                            pal,
+                        ) {
+                            actions.push(AppAction::OpenExternalUrl(release_url.clone()));
+                        }
+                    }
+                    _ => {
+                        let busy = matches!(
+                            update_state,
+                            UpdateState::Checking | UpdateState::Downloading { .. }
+                        );
+                        if action_button(
+                            ui,
+                            assets,
+                            if busy {
+                                i18n.t("Проверка...", "Checking...")
+                            } else {
+                                i18n.t("Проверить обновления", "Check for updates")
+                            },
+                            Some(AppIcon::RefreshCw),
+                            false,
+                            false,
+                            !busy,
+                            pal,
+                        )
+                        .clicked
+                        {
+                            actions.push(AppAction::CheckForUpdates);
+                        }
+                        if subtle_icon_action(
+                            ui,
+                            assets,
+                            AppIcon::ExternalLink,
+                            "GitHub Releases",
+                            false,
+                            pal,
+                        ) {
+                            actions.push(AppAction::OpenExternalUrl(
+                                GITHUB_RELEASES_URL.to_string(),
+                            ));
+                        }
+                    }
+                }
+            });
         });
         } // end SettingsTab::Account
 

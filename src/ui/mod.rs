@@ -36,6 +36,7 @@ use crate::ui::views::queue_drawer::show_queue_drawer;
 use crate::ui::views::search::{SearchState, show_search_view};
 use crate::ui::views::settings::{SettingsState, show_settings_view};
 use crate::ui::views::track_detail::{TrackDetailState, show_track_detail_view};
+use crate::updater::{self, UpdateState};
 use crate::vpn::{VlessSubscriptionInfo, VpnStatus, XrayManager, fetch_vless_subscription};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use rand::Rng as _;
@@ -122,6 +123,7 @@ enum AsyncEvent {
     VlessSubFetched(Result<(String, VlessSubscriptionInfo), String>),
     VpnConnected(Result<u16, String>),
     XrayDownloaded(Result<(), String>),
+    UpdateStateChanged(UpdateState),
     ToastMessage {
         msg: String,
         is_error: bool,
@@ -176,6 +178,7 @@ pub struct SoundCloudApp {
     settings: SettingsState,
     notifications: Vec<NotificationActivity>,
     notifications_loading: bool,
+    update_state: UpdateState,
 
     // Playback & Queue
     queue: Vec<Track>,
@@ -294,6 +297,7 @@ impl SoundCloudApp {
             settings: SettingsState::new(),
             notifications: Vec::new(),
             notifications_loading: false,
+            update_state: UpdateState::Idle,
             queue: Vec::new(),
             queue_index: None,
             active_playlist_key: None,
@@ -334,6 +338,130 @@ impl SoundCloudApp {
             self.spawn_load_me();
         }
         self.spawn_load_home();
+        self.spawn_check_for_updates(true);
+    }
+
+    fn spawn_check_for_updates(&mut self, silent: bool) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        let proxy = self.config.proxy.clone();
+        let socks = self.vpn.active_socks_url();
+        let lang = self.config.language;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+
+        self.rt.spawn(async move {
+            let i18n = I18n::new(lang);
+            let http = match updater::build_updater_http_client(&proxy, socks.as_deref()) {
+                Ok(c) => c,
+                Err(e) => {
+                    if silent {
+                        let _ = tx.send(AsyncEvent::UpdateStateChanged(UpdateState::Idle));
+                    } else {
+                        let msg = e.to_string();
+                        let _ = tx.send(AsyncEvent::UpdateStateChanged(UpdateState::Error(
+                            msg.clone(),
+                        )));
+                        let _ = tx.send(AsyncEvent::ToastMessage { msg, is_error: true });
+                    }
+                    Self::wake(&waker);
+                    return;
+                }
+            };
+
+            match updater::check_latest_release(&http).await {
+                Ok(Some(info)) => {
+                    let ver = info.version.clone();
+                    let _ = tx.send(AsyncEvent::UpdateStateChanged(UpdateState::Downloading {
+                        version: ver.clone(),
+                        progress: 0.0,
+                    }));
+                    Self::wake(&waker);
+
+                    let mut last_sent = -1.0_f32;
+                    let tx_prog = tx.clone();
+                    let waker_prog = waker.clone();
+                    let ver_prog = ver.clone();
+                    match updater::download_installer(&http, &info, move |p| {
+                        if (p - last_sent).abs() >= 0.02 || p >= 0.99 {
+                            last_sent = p;
+                            let _ = tx_prog.send(AsyncEvent::UpdateStateChanged(
+                                UpdateState::Downloading {
+                                    version: ver_prog.clone(),
+                                    progress: p,
+                                },
+                            ));
+                            Self::wake(&waker_prog);
+                        }
+                    })
+                    .await
+                    {
+                        Ok(installer_path) => {
+                            let _ = tx.send(AsyncEvent::UpdateStateChanged(
+                                UpdateState::ReadyToInstall {
+                                    version: ver.clone(),
+                                    installer_path,
+                                    release_url: info.release_url,
+                                },
+                            ));
+                            let _ = tx.send(AsyncEvent::ToastMessage {
+                                msg: format!(
+                                    "{} v{} — {}",
+                                    i18n.t("Готово обновление", "Update ready"),
+                                    ver,
+                                    i18n.t(
+                                        "нажмите «Перезапустить и обновить»",
+                                        "click «Restart to update»"
+                                    )
+                                ),
+                                is_error: false,
+                            });
+                        }
+                        Err(e) => {
+                            tracing::warn!("Auto-update download failed: {}", e);
+                            let msg = e.to_string();
+                            let _ = tx.send(AsyncEvent::UpdateStateChanged(if silent {
+                                UpdateState::Idle
+                            } else {
+                                UpdateState::Error(msg.clone())
+                            }));
+                            if !silent {
+                                let _ = tx.send(AsyncEvent::ToastMessage { msg, is_error: true });
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    let _ = tx.send(AsyncEvent::UpdateStateChanged(UpdateState::UpToDate));
+                    if !silent {
+                        let _ = tx.send(AsyncEvent::ToastMessage {
+                            msg: i18n
+                                .t("Установлена последняя версия", "You are on the latest version")
+                                .to_string(),
+                            is_error: false,
+                        });
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!("Update check error: {}", e);
+                    if silent {
+                        let _ = tx.send(AsyncEvent::UpdateStateChanged(UpdateState::Idle));
+                    } else {
+                        let msg = e.to_string();
+                        let _ = tx.send(AsyncEvent::UpdateStateChanged(UpdateState::Error(
+                            msg.clone(),
+                        )));
+                        let _ = tx.send(AsyncEvent::ToastMessage { msg, is_error: true });
+                    }
+                }
+            }
+            Self::wake(&waker);
+        });
     }
 
     fn current_track(&self) -> Option<&Track> {
@@ -933,6 +1061,9 @@ impl SoundCloudApp {
                     }
                     Err(e) => self.push_toast(ctx, e, true),
                 },
+                AsyncEvent::UpdateStateChanged(new_state) => {
+                    self.update_state = new_state;
+                }
                 AsyncEvent::ToastMessage { msg, is_error } => {
                     self.push_toast(ctx, msg, is_error);
                 }
@@ -1756,6 +1887,24 @@ impl SoundCloudApp {
                         let _ = tx.send(AsyncEvent::XrayDownloaded(res));
                         Self::wake(&waker);
                     });
+                }
+                AppAction::CheckForUpdates => {
+                    self.spawn_check_for_updates(false);
+                }
+                AppAction::RestartToUpdate => {
+                    if let UpdateState::ReadyToInstall {
+                        ref installer_path, ..
+                    } = self.update_state
+                    {
+                        match updater::launch_installer_for_restart(installer_path) {
+                            Ok(()) => {
+                                self.audio.stop();
+                                self.vpn.disconnect();
+                                ctx.close_window();
+                            }
+                            Err(e) => self.push_toast(ctx, e.to_string(), true),
+                        }
+                    }
                 }
                 AppAction::UpdateDiscordConfig => {
                     self.discord.update_config(self.config.discord_rpc.clone());
@@ -2928,6 +3077,7 @@ impl rust_glass::App for SoundCloudApp {
                                     self.me.as_ref(),
                                     &active_cid,
                                     &rpc_status,
+                                    &self.update_state,
                                     &pal,
                                     i18n,
                                     &mut self.assets,
@@ -2951,6 +3101,7 @@ impl rust_glass::App for SoundCloudApp {
             self.me.as_ref(),
             self.browser_auth.is_some(),
             self.notifications.len(),
+            &self.update_state,
             &pal,
             i18n,
             &mut self.assets,
@@ -3258,6 +3409,7 @@ impl rust_glass::App for SoundCloudApp {
         if is_playing
             || snap.status == PlaybackStatus::Loading
             || self.loading_playlist_key.is_some()
+            || matches!(self.update_state, UpdateState::Downloading { .. })
         {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if self.browser_auth.is_some() {

@@ -11,7 +11,10 @@
     <img src="https://img.shields.io/badge/Renderer-wgpu%20(Vulkan%20%2F%20DX12)-7C3AED?style=for-the-badge&logo=vulkan&logoColor=white" alt="wgpu" />
     <img src="https://img.shields.io/badge/Audio-Symphonia%20%2B%20CPAL%20WASAPI-FF5500?style=for-the-badge" alt="Pure Rust Audio" />
     <img src="https://img.shields.io/badge/Vault-Windows%20DPAPI%20%2B%20HWID-16A34A?style=for-the-badge&logo=letsencrypt&logoColor=white" alt="DPAPI Encrypted" />
-    <img src="https://img.shields.io/badge/Tests-58%20Passing-22C55E?style=for-the-badge" alt="Tests Passing" />
+    <img src="https://img.shields.io/badge/Tests-61%20Passing-22C55E?style=for-the-badge" alt="Tests Passing" />
+    <a href="https://github.com/ejesque/SoundCloudDesktop/releases/latest">
+      <img src="https://img.shields.io/github/v/release/ejesque/SoundCloudDesktop?style=for-the-badge&color=FF5500&label=Download" alt="Latest Release" />
+    </a>
   </p>
 
   <p>
@@ -79,6 +82,7 @@
 - **App-Scoped Xray-core Routing**: Optional VLESS subscription / `vless://` client in `Settings → Proxy` using official `XTLS/Xray-core` running on a random ephemeral local SOCKS5 port (`127.0.0.1:<random>`), strictly isolated to SoundCloud traffic and **OFF by default**.
 - **Crash-Proof Process Lifecycle**: Child `xray.exe` is bound to a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), so the OS kernel terminates it immediately even if the client is force-killed via Task Manager.
 - **Discord Rich Presence**: Direct Windows named-pipe IPC (`\\.\pipe\discord-ipc-0..9`) showing track title, artist, artwork, and live elapsed timestamps.
+- **Built-in Auto-Updater**: Automatically checks [GitHub Releases](https://github.com/ejesque/SoundCloudDesktop/releases) on startup, downloads newer installers in the background with live progress, and surfaces a one-click **Restart to update** button in the top bar and Settings.
 
 ---
 
@@ -99,9 +103,10 @@ All sensitive user data — including your SoundCloud `oauth_token`, VLESS/Proxy
 ## 📦 Installation
 
 ### Option 1: Windows Installer (Recommended)
-1. Download or build **`dist/SoundCloudDesktop-Setup.exe`**.
+1. Download **`SoundCloudDesktop-Setup.exe`** directly from the [**GitHub Releases**](https://github.com/ejesque/SoundCloudDesktop/releases/latest) page.
 2. Run `SoundCloudDesktop-Setup.exe` and choose your install directory (defaults to `%LOCALAPPDATA%\Programs\SoundCloudDesktop`, **no administrator privileges required**).
 3. Toggle Desktop and Start Menu shortcuts as desired and click **Install**.
+4. Future releases are downloaded automatically in the background — click **Restart to update** in the navbar (or `Settings → Account → Application updates`) to upgrade in place and relaunch.
 
 #### Uninstalling
 SoundCloudDesktop registers cleanly with Windows and can be removed in one click via any of:
@@ -117,6 +122,7 @@ SoundCloudDesktop registers cleanly with Windows and can be removed in one click
 SoundCloudDesktop/
 ├── src/
 │   ├── main.rs               # Entry point, Tokio runtime lifecycle & clean shutdown
+│   ├── updater.rs            # GitHub Releases auto-updater + silent in-place restart & relaunch
 │   ├── secure_store.rs       # Windows DPAPI + HWID hardware-bound encrypted vault (SCV1)
 │   ├── config.rs             # Encrypted config persistence & legacy JSON auto-migration
 │   ├── auth.rs               # 1-click loopback browser sign-in + token sanitization
@@ -146,7 +152,7 @@ SoundCloudDesktop/
 
 ### Run Tests & Build Client
 ```powershell
-# Run the full test suite (58 tests) with warnings denied
+# Run the full test suite (61 tests) with warnings denied
 $env:RUSTFLAGS = "-D warnings"
 cargo test
 

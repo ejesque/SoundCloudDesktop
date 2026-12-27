@@ -144,6 +144,8 @@ pub enum AppAction {
     ConnectVpn,
     DisconnectVpn,
     DownloadXrayCore,
+    CheckForUpdates,
+    RestartToUpdate,
     ClearImageCache,
     OpenExternalUrl(String),
     CopyToClipboard(String),

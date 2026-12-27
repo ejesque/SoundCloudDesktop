@@ -390,20 +390,58 @@ impl App for SetupApp {
     }
 }
 
+fn wait_for_pid_exit(pid: u32, max_wait: std::time::Duration) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let deadline = std::time::Instant::now() + max_wait;
+        while std::time::Instant::now() < deadline {
+            let mut cmd = std::process::Command::new("tasklist");
+            cmd.args(["/FI", &format!("PID eq {}", pid), "/NH"])
+                .creation_flags(soundcloud_installer::CREATE_NO_WINDOW);
+            if let Ok(out) = cmd.output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if !text.contains(&pid.to_string()) {
+                    break;
+                }
+            } else {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, max_wait);
+    }
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let silent = args.iter().any(|a| a == "--silent" || a == "/S");
     let no_shortcuts = args.iter().any(|a| a == "--no-shortcuts");
     let no_reg = args.iter().any(|a| a == "--no-registry");
+    let relaunch = args.iter().any(|a| a == "--relaunch");
     let custom_dir = args
         .windows(2)
         .find(|w| w[0] == "--dir")
         .map(|w| PathBuf::from(&w[1]));
+    let wait_pid = args
+        .windows(2)
+        .find(|w| w[0] == "--wait-pid")
+        .and_then(|w| w[1].parse::<u32>().ok());
 
     if silent {
+        if let Some(pid) = wait_pid {
+            wait_for_pid_exit(pid, std::time::Duration::from_secs(5));
+        }
         let dir = custom_dir.unwrap_or_else(default_install_dir);
         run_install_steps(&dir, !no_shortcuts, !no_shortcuts, !no_reg, |_, _| {})
             .map_err(|e| e.to_string())?;
+        if relaunch {
+            let exe = dir.join("soundcloud-rs.exe");
+            let _ = std::process::Command::new(&exe).current_dir(&dir).spawn();
+        }
         return Ok(());
     }
 
