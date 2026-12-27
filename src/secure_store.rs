@@ -10,12 +10,17 @@ use anyhow::{Result, anyhow};
 use sha2::{Digest, Sha256};
 
 const VAULT_MAGIC: &[u8; 4] = b"SCV1";
-const ENTROPY_DOMAIN: &[u8] = b"SoundCloudNative::HWID-DPAPI-v1";
+const ENTROPY_DOMAIN: &[u8] = b"SoundCloudDesktop::HWID-DPAPI-v1";
+const LEGACY_ENTROPY_DOMAIN: &[u8] = b"SoundCloudNative::HWID-DPAPI-v1";
 
 /// Computes a deterministic 32-byte hardware-bound entropy digest for this machine.
 pub fn hardware_entropy() -> [u8; 32] {
+    hardware_entropy_for_domain(ENTROPY_DOMAIN)
+}
+
+fn hardware_entropy_for_domain(domain: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(ENTROPY_DOMAIN);
+    hasher.update(domain);
 
     #[cfg(windows)]
     {
@@ -66,10 +71,17 @@ pub fn encrypt_for_this_pc(plaintext: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Decrypts a `SCV1` vault blob created on this Windows user and PC.
+/// Falls back to legacy entropy domain seamlessly when migrating from earlier vault versions.
 /// Returns `Err` if the blob is tampered with or was created on another PC/user.
 pub fn decrypt_for_this_pc(blob: &[u8]) -> Result<Vec<u8>> {
     let entropy = hardware_entropy();
-    decrypt_with_entropy(blob, &entropy)
+    match decrypt_with_entropy(blob, &entropy) {
+        Ok(plain) => Ok(plain),
+        Err(primary_err) => {
+            let legacy = hardware_entropy_for_domain(LEGACY_ENTROPY_DOMAIN);
+            decrypt_with_entropy(blob, &legacy).map_err(|_| primary_err)
+        }
+    }
 }
 
 /// Encrypts `plaintext` with Windows DPAPI + explicit `entropy`.

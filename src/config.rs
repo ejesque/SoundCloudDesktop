@@ -383,7 +383,7 @@ impl AppConfig {
                 return PathBuf::from(trimmed);
             }
         }
-        if let Some(proj) = ProjectDirs::from("com", "SoundCloudNative", "soundcloud-rs") {
+        if let Some(proj) = ProjectDirs::from("com", "SoundCloudDesktop", "soundcloud-rs") {
             proj.config_dir().to_path_buf()
         } else {
             PathBuf::from(".soundcloud-rs")
@@ -391,7 +391,7 @@ impl AppConfig {
     }
 
     pub fn cache_dir() -> PathBuf {
-        if let Some(proj) = ProjectDirs::from("com", "SoundCloudNative", "soundcloud-rs") {
+        if let Some(proj) = ProjectDirs::from("com", "SoundCloudDesktop", "soundcloud-rs") {
             proj.cache_dir().to_path_buf()
         } else {
             PathBuf::from(".soundcloud-rs-cache")
@@ -415,7 +415,28 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        Self::load_from_dir(&Self::config_dir())
+        let dir = Self::config_dir();
+        if dir.join("config.scv").exists() || dir.join("config.json").exists() {
+            return Self::load_from_dir(&dir);
+        }
+        // Seamless migration from earlier `SoundCloudNative` folder when using default config dir
+        if std::env::var("SOUNDCLOUD_CONFIG_DIR")
+            .ok()
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true)
+        {
+            if let Some(legacy_proj) = ProjectDirs::from("com", "SoundCloudNative", "soundcloud-rs")
+            {
+                let legacy_dir = legacy_proj.config_dir();
+                if legacy_dir.join("config.scv").exists() || legacy_dir.join("config.json").exists()
+                {
+                    let cfg = Self::load_from_dir(legacy_dir);
+                    let _ = cfg.save_to_dir(&dir);
+                    return cfg;
+                }
+            }
+        }
+        Self::default()
     }
 
     pub fn load_from_dir(dir: &std::path::Path) -> Self {

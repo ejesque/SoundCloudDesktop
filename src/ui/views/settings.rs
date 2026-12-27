@@ -173,7 +173,7 @@ pub fn show_settings_view(
     let prev_opacity = ui.opacity;
     ui.opacity *= 0.25 + 0.75 * state.tab_fade;
 
-    let col_w = ui.available_width().min(800.0);
+    let col_w = ui.available_width().min(620.0);
     let dropdown_id = Id::new("vless_server_dropdown");
     let mut dropdown_anchor: Option<Rect> = None;
 
@@ -1003,24 +1003,28 @@ pub fn show_settings_view(
                 }
             });
 
-            // Auto-connect & Auto-update native Liquid Glass Toggles
+            // Auto-connect & Auto-update native Liquid Glass Toggles (compact comfortable width)
             let mut vpn_cfg_changed = false;
-            vpn_cfg_changed |= ui
-                .add(
-                    Toggle::new(&mut config.vpn.auto_connect)
-                        .label(i18n.t("Всегда включать при запуске", "Always connect on startup"))
-                        .tint(SC_ORANGE)
-                        .scale(0.86),
-                )
-                .changed;
-            vpn_cfg_changed |= ui
-                .add(
-                    Toggle::new(&mut config.vpn.auto_update_subscription)
-                        .label(i18n.t("Автообновлять подписку", "Auto-update subscription"))
-                        .tint(SC_ORANGE)
-                        .scale(0.86),
-                )
-                .changed;
+            let toggle_w = ui.available_width().min(480.0);
+            ui.vertical(toggle_w, |ui| {
+                ui.spacing = 6.0;
+                vpn_cfg_changed |= ui
+                    .add(
+                        Toggle::new(&mut config.vpn.auto_connect)
+                            .label(i18n.t("Всегда включать при запуске", "Always connect on startup"))
+                            .tint(SC_ORANGE)
+                            .scale(0.86),
+                    )
+                    .changed;
+                vpn_cfg_changed |= ui
+                    .add(
+                        Toggle::new(&mut config.vpn.auto_update_subscription)
+                            .label(i18n.t("Автообновлять подписку", "Auto-update subscription"))
+                            .tint(SC_ORANGE)
+                            .scale(0.86),
+                    )
+                    .changed;
+            });
             if vpn_cfg_changed {
                 config.save();
             }
@@ -1195,18 +1199,21 @@ pub fn show_settings_view(
         // Fallback Proxy (when VLESS is off)
         section_heading(ui, pal, i18n.t("Системный и ручной прокси", "System and manual proxy"));
 
-        if ui
-            .add(
-                Toggle::new(&mut config.proxy.use_system_proxy)
-                    .label(i18n.t(
-                        "Использовать системный прокси Windows (если VLESS выключен)",
-                        "Use Windows system proxy (when VLESS is off)",
-                    ))
-                    .tint(SC_ORANGE)
-                    .scale(0.86),
-            )
-            .changed
-        {
+        let mut sys_proxy_changed = false;
+        ui.vertical(col_w.min(480.0), |ui| {
+            sys_proxy_changed = ui
+                .add(
+                    Toggle::new(&mut config.proxy.use_system_proxy)
+                        .label(i18n.t(
+                            "Использовать системный прокси Windows (если VLESS выключен)",
+                            "Use Windows system proxy (when VLESS is off)",
+                        ))
+                        .tint(SC_ORANGE)
+                        .scale(0.86),
+                )
+                .changed;
+        });
+        if sys_proxy_changed {
             config.save();
         }
         ui.space(6.0);
@@ -1274,32 +1281,33 @@ pub fn show_settings_view(
         });
 
         ui.space(8.0);
-        if ui
-            .add(
-                Toggle::new(&mut config.prefer_aes_hls_for_go_plus)
-                    .label(i18n.t(
-                        "Нативная расшифровка AES-128 Encrypted-HLS для защищённых треков Go+",
-                        "Native AES-128 Encrypted-HLS decryption for Go+ protected tracks",
-                    ))
-                    .tint(SC_ORANGE)
-                    .scale(0.88),
-            )
-            .changed
-        {
-            config.save();
-        }
-        if ui
-            .add(
-                Toggle::new(&mut config.autoplay_related)
-                    .label(i18n.t(
-                        "Подбирать похожие треки после окончания очереди",
-                        "Autoplay related tracks when queue finishes",
-                    ))
-                    .tint(SC_ORANGE)
-                    .scale(0.88),
-            )
-            .changed
-        {
+        let mut audio_toggles_changed = false;
+        ui.vertical(col_w.min(540.0), |ui| {
+            ui.spacing = 6.0;
+            audio_toggles_changed |= ui
+                .add(
+                    Toggle::new(&mut config.prefer_aes_hls_for_go_plus)
+                        .label(i18n.t(
+                            "Нативная расшифровка AES-128 Encrypted-HLS для треков Go+",
+                            "AES-128 Encrypted-HLS decryption for Go+ protected tracks",
+                        ))
+                        .tint(SC_ORANGE)
+                        .scale(0.88),
+                )
+                .changed;
+            audio_toggles_changed |= ui
+                .add(
+                    Toggle::new(&mut config.autoplay_related)
+                        .label(i18n.t(
+                            "Подбирать похожие треки после окончания очереди",
+                            "Autoplay related tracks when queue finishes",
+                        ))
+                        .tint(SC_ORANGE)
+                        .scale(0.88),
+                )
+                .changed;
+        });
+        if audio_toggles_changed {
             config.save();
         }
 
@@ -1350,45 +1358,50 @@ pub fn show_settings_view(
         ui.space(6.0);
 
         let mut rpc_changed = false;
-        rpc_changed |= ui
-            .add(
-                Toggle::new(&mut config.discord_rpc.enabled)
-                    .label(i18n.t(
-                        "Показывать текущий трек в статусе Discord",
-                        "Show currently playing track in Discord status",
-                    ))
-                    .tint(SC_ORANGE)
-                    .scale(0.90),
-            )
-            .changed;
+        ui.vertical(col_w.min(480.0), |ui| {
+            ui.spacing = 6.0;
+            rpc_changed |= ui
+                .add(
+                    Toggle::new(&mut config.discord_rpc.enabled)
+                        .label(i18n.t(
+                            "Показывать текущий трек в статусе Discord",
+                            "Show currently playing track in Discord status",
+                        ))
+                        .tint(SC_ORANGE)
+                        .scale(0.90),
+                )
+                .changed;
 
-        ui.space(4.0);
+            let prev_enabled = ui.enabled;
+            ui.enabled = config.discord_rpc.enabled;
+            rpc_changed |= ui
+                .add(
+                    Toggle::new(&mut config.discord_rpc.show_timestamps)
+                        .label(i18n.t("Показывать таймер прослушивания", "Show elapsed time"))
+                        .tint(SC_ORANGE)
+                        .scale(0.84),
+                )
+                .changed;
+            rpc_changed |= ui
+                .add(
+                    Toggle::new(&mut config.discord_rpc.show_artwork)
+                        .label(i18n.t("Показывать обложку трека", "Show track artwork"))
+                        .tint(SC_ORANGE)
+                        .scale(0.84),
+                )
+                .changed;
+            rpc_changed |= ui
+                .add(
+                    Toggle::new(&mut config.discord_rpc.show_when_paused)
+                        .label(i18n.t("Сохранять статус на паузе", "Keep status while paused"))
+                        .tint(SC_ORANGE)
+                        .scale(0.84),
+                )
+                .changed;
+            ui.enabled = prev_enabled;
+        });
         let prev_enabled = ui.enabled;
         ui.enabled = config.discord_rpc.enabled;
-        rpc_changed |= ui
-            .add(
-                Toggle::new(&mut config.discord_rpc.show_timestamps)
-                    .label(i18n.t("Показывать таймер прослушивания", "Show elapsed time"))
-                    .tint(SC_ORANGE)
-                    .scale(0.84),
-            )
-            .changed;
-        rpc_changed |= ui
-            .add(
-                Toggle::new(&mut config.discord_rpc.show_artwork)
-                    .label(i18n.t("Показывать обложку трека", "Show track artwork"))
-                    .tint(SC_ORANGE)
-                    .scale(0.84),
-            )
-            .changed;
-        rpc_changed |= ui
-            .add(
-                Toggle::new(&mut config.discord_rpc.show_when_paused)
-                    .label(i18n.t("Сохранять статус на паузе", "Keep status while paused"))
-                    .tint(SC_ORANGE)
-                    .scale(0.84),
-            )
-            .changed;
         ui.space(6.0);
         ui.horizontal(|ui| {
             ui.spacing = 10.0;
@@ -1494,27 +1507,32 @@ pub fn show_settings_view(
                 ],
             );
         });
-        ui.space(6.0);
-        ui_changed |= ui
-            .add(
-                Toggle::new(&mut config.smooth_animations)
-                    .label(i18n.t("Плавные Liquid Glass анимации", "Smooth Liquid Glass animations"))
-                    .tint(SC_ORANGE)
-                    .scale(0.86),
-            )
-            .changed;
-        ui.space(4.0);
-        ui_changed |= ui
-            .add(
-                Toggle::new(&mut config.reactive_background)
-                    .label(i18n.t(
-                        "Живой фон в ритм музыки",
-                        "Beat-reactive ambient background",
-                    ))
-                    .tint(SC_ORANGE)
-                    .scale(0.86),
-            )
-            .changed;
+        ui.space(8.0);
+        ui.vertical(col_w.min(460.0), |ui| {
+            ui.spacing = 6.0;
+            ui_changed |= ui
+                .add(
+                    Toggle::new(&mut config.smooth_animations)
+                        .label(i18n.t(
+                            "Плавные Liquid Glass анимации",
+                            "Smooth Liquid Glass animations",
+                        ))
+                        .tint(SC_ORANGE)
+                        .scale(0.86),
+                )
+                .changed;
+            ui_changed |= ui
+                .add(
+                    Toggle::new(&mut config.reactive_background)
+                        .label(i18n.t(
+                            "Живой фон в ритм музыки",
+                            "Beat-reactive ambient background",
+                        ))
+                        .tint(SC_ORANGE)
+                        .scale(0.86),
+                )
+                .changed;
+        });
         if ui_changed {
             config.save();
         }

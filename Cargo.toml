@@ -2,7 +2,7 @@
 name = "soundcloud-rs"
 version = "0.1.0"
 edition = "2024"
-description = "Pure native Rust SoundCloud desktop client with Go+ HLS/AES-128 audio engine and Discord Rich Presence"
+description = "SoundCloudDesktop — pure-Rust SoundCloud desktop client with Liquid Glass UI, Go+ HLS/AES-128 audio engine and Discord Rich Presence"
 
 [dependencies]
 # GPU-accelerated pure-native Liquid Glass GUI (wgpu DX12/Vulkan, cosmic-text system fonts with Cyrillic)

@@ -33,7 +33,7 @@ fn main() -> Result<(), String> {
     let rt_handle = rt.handle().clone();
 
     let options = Options {
-        title: "SoundCloud".into(),
+        title: "SoundCloudDesktop".into(),
         size: (1280.0, 820.0),
         min_size: Some((960.0, 620.0)),
         decorations: false,

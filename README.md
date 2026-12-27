@@ -1,8 +1,8 @@
 <div align="center">
-  <img src="assets/logo.png" alt="SoundCloud Native Logo" width="128" />
-  <h1>SoundCloud Native</h1>
+  <img src="assets/logo.png" alt="SoundCloudDesktop Logo" width="128" />
+  <h1>SoundCloudDesktop</h1>
   <p>
-    <strong>A 100% pure-native Rust desktop client for SoundCloud — zero WebView, zero Electron, GPU-accelerated Liquid Glass UI, lock-free audio engine, Go+ HLS/AES-128 streaming, hardware-bound DPAPI encryption, and built-in Xray-core proxy routing.</strong>
+    <strong>A pure-Rust desktop client for SoundCloud — zero WebView, zero Electron, GPU-accelerated Liquid Glass UI, lock-free audio engine, Go+ HLS/AES-128 streaming, hardware-bound DPAPI encryption, and built-in Xray-core proxy routing.</strong>
   </p>
 
   <p>
@@ -31,12 +31,12 @@
 
 ### 🏠 Home — OLED Dark Liquid Glass & Scrollable Carousels
 <p align="center">
-  <img src="docs/screenshots/home.png" alt="SoundCloud Native Home" width="100%" />
+  <img src="docs/screenshots/home.png" alt="SoundCloudDesktop Home" width="100%" />
 </p>
 
 ### 🎵 Search & Real-Time Waveform Playback
 <p align="center">
-  <img src="docs/screenshots/search_playback.png" alt="SoundCloud Native Search and Waveform Playback" width="100%" />
+  <img src="docs/screenshots/search_playback.png" alt="SoundCloudDesktop Search and Waveform Playback" width="100%" />
 </p>
 
 ### ⚙️ Tabbed Settings — Appearance & Built-in VLESS Proxy (Xray-core)
@@ -53,16 +53,16 @@
   </tr>
 </table>
 
-### 📦 Native Liquid Glass Windows Installer
+### 📦 Liquid Glass Windows Installer
 <p align="center">
-  <img src="docs/screenshots/installer.png" alt="SoundCloud Native Windows Installer" width="520" />
+  <img src="docs/screenshots/installer.png" alt="SoundCloudDesktop Windows Installer" width="520" />
 </p>
 
 ---
 
 ## 🚀 Features
 
-### 🎨 Pure-Native GPU Liquid Glass Interface
+### 🎨 Pure-Rust GPU Liquid Glass Interface
 - **Zero WebView / Electron / Chromium**: Rendered directly on the GPU via `wgpu` (Vulkan / DirectX 12), `winit`, and `cosmic-text` using an audited vendored `rust-glass` Liquid Glass engine (`vendor/rust-glass`).
 - **Interactive Draggable Glass Lenses**: Every tab bar (`Home / Feed / Library`, Library, Profile, Settings) and segmented control features a cursor-draggable refractive glass lens with spring physics and optical magnification.
 - **Frameless Rounded Window**: Custom frosted obsidian 3-button window controls (`— □ ×`), drag-to-move title bar, edge/corner resize handles, and instant clean exit.
@@ -78,13 +78,13 @@
 ### 🌐 Isolated Built-in VLESS Proxy (`Xray-core`) & Discord Rich Presence
 - **App-Scoped Xray-core Routing**: Optional VLESS subscription / `vless://` client in `Settings → Proxy` using official `XTLS/Xray-core` running on a random ephemeral local SOCKS5 port (`127.0.0.1:<random>`), strictly isolated to SoundCloud traffic and **OFF by default**.
 - **Crash-Proof Process Lifecycle**: Child `xray.exe` is bound to a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), so the OS kernel terminates it immediately even if the client is force-killed via Task Manager.
-- **Discord Rich Presence**: Native Windows named-pipe IPC (`\\.\pipe\discord-ipc-0..9`) showing track title, artist, artwork, and live elapsed timestamps.
+- **Discord Rich Presence**: Direct Windows named-pipe IPC (`\\.\pipe\discord-ipc-0..9`) showing track title, artist, artwork, and live elapsed timestamps.
 
 ---
 
 ## 🔒 Security & Encryption
 
-All sensitive user data — including your SoundCloud `oauth_token`, VLESS/Proxy subscription URLs, server credentials, and custom proxy settings — is stored exclusively in an **encrypted binary vault** (`%APPDATA%\SoundCloudNative\soundcloud-rs\config\config.scv`).
+All sensitive user data — including your SoundCloud `oauth_token`, VLESS/Proxy subscription URLs, server credentials, and custom proxy settings — is stored exclusively in an **encrypted binary vault** (`%APPDATA%\SoundCloudDesktop\soundcloud-rs\config\config.scv`).
 
 | Protection Layer | Implementation |
 | :--- | :--- |
@@ -99,14 +99,14 @@ All sensitive user data — including your SoundCloud `oauth_token`, VLESS/Proxy
 ## 📦 Installation
 
 ### Option 1: Windows Installer (Recommended)
-1. Download or build **`dist/SoundCloud-Setup.exe`**.
-2. Run `SoundCloud-Setup.exe` and choose your install directory (defaults to `%LOCALAPPDATA%\Programs\SoundCloud`, **no administrator privileges required**).
+1. Download or build **`dist/SoundCloudDesktop-Setup.exe`**.
+2. Run `SoundCloudDesktop-Setup.exe` and choose your install directory (defaults to `%LOCALAPPDATA%\Programs\SoundCloudDesktop`, **no administrator privileges required**).
 3. Toggle Desktop and Start Menu shortcuts as desired and click **Install**.
 
 #### Uninstalling
-SoundCloud registers cleanly with Windows and can be removed in one click via any of:
-- **Windows Settings → Apps → Installed Apps → SoundCloud → Uninstall**
-- **Start Menu → SoundCloud → Uninstall SoundCloud**
+SoundCloudDesktop registers cleanly with Windows and can be removed in one click via any of:
+- **Windows Settings → Apps → Installed Apps → SoundCloudDesktop → Uninstall**
+- **Start Menu → SoundCloudDesktop → Uninstall SoundCloudDesktop**
 - Running `Uninstall.exe` inside the installation directory (optionally removing your encrypted vault as well)
 
 ---
@@ -114,7 +114,7 @@ SoundCloud registers cleanly with Windows and can be removed in one click via an
 ## 🏗️ Architecture
 
 ```text
-SoundCloud/
+SoundCloudDesktop/
 ├── src/
 │   ├── main.rs               # Entry point, Tokio runtime lifecycle & clean shutdown
 │   ├── secure_store.rs       # Windows DPAPI + HWID hardware-bound encrypted vault (SCV1)
@@ -122,14 +122,14 @@ SoundCloud/
 │   ├── auth.rs               # 1-click loopback browser sign-in + token sanitization
 │   ├── assets.rs             # Embedded 64x64 icons, FlagCDN country flags, logo & window icon
 │   ├── image_cache.rs        # Async artwork cache + 24-bin HSV 3-color palette extraction
-│   ├── discord_rpc.rs        # Native Windows named-pipe Discord Rich Presence IPC
+│   ├── discord_rpc.rs        # Direct Windows named-pipe Discord Rich Presence IPC
 │   ├── api/                  # Official SoundCloud API v2 client, endpoints & HLS/DRM resolver
 │   ├── audio/                # Symphonia continuous HLS decoder, AES-128, lock-free rtrb + CPAL WASAPI
 │   ├── vpn/                  # VLESS URI/subscription parser & Xray-core Job Object manager
-│   └── ui/                   # Pure-native Liquid Glass views, navbar, 3-zone player bar, waveforms
+│   └── ui/                   # Pure-Rust Liquid Glass views, navbar, 3-zone player bar, waveforms
 ├── vendor/rust-glass/        # Audited pure-Rust GPU Liquid Glass UI toolkit (wgpu + winit)
-├── installer/                # Native Liquid Glass Windows Setup & Uninstaller crate
-│   ├── src/bin/setup.rs      # Self-extracting SoundCloud-Setup.exe wizard
+├── installer/                # Liquid Glass Windows Setup & Uninstaller crate
+│   ├── src/bin/setup.rs      # Self-extracting SoundCloudDesktop-Setup.exe wizard
 │   ├── src/bin/uninstall.rs  # Standalone Uninstall.exe with self-cleanup
 │   └── build_installer.ps1   # One-command release + installer bundle script
 └── docs/screenshots/         # Clean guest-mode application screenshots
@@ -155,12 +155,12 @@ cargo build --release
 ```
 The compiled binary is written to `target\release\soundcloud-rs.exe`.
 
-### Build the Self-Contained Windows Installer (`dist\SoundCloud-Setup.exe`)
+### Build the Self-Contained Windows Installer (`dist\SoundCloudDesktop-Setup.exe`)
 Place the official `XTLS/Xray-core` Windows x64 runtime (`xray.exe`, `geoip.dat`, `geosite.dat`) in `xray\` (or let the app download it automatically at runtime), then run:
 ```powershell
 .\installer\build_installer.ps1
 ```
-This builds `soundcloud-rs.exe`, `Uninstall.exe`, packs the compressed payload, and produces a single self-contained `dist\SoundCloud-Setup.exe`.
+This builds `soundcloud-rs.exe`, `Uninstall.exe`, packs the compressed payload, and produces a single self-contained `dist\SoundCloudDesktop-Setup.exe`.
 
 ---
 
@@ -183,4 +183,4 @@ This builds `soundcloud-rs.exe`, `Uninstall.exe`, packs the compressed payload, 
 
 ## ⚖️ Disclaimer
 
-This is an independent, unofficial native desktop client for SoundCloud. SoundCloud and the SoundCloud logo are trademarks of SoundCloud Global Limited & Co. KG. Users are responsible for complying with SoundCloud's Terms of Use. Tracks protected by proprietary Widevine/PlayReady DRM are not bypassed and are displayed as unavailable with a link to open them in an official browser.
+This is an independent, unofficial desktop client for SoundCloud (`SoundCloudDesktop`). SoundCloud and the SoundCloud logo are trademarks of SoundCloud Global Limited & Co. KG. Users are responsible for complying with SoundCloud's Terms of Use. Tracks protected by proprietary Widevine/PlayReady DRM are not bypassed and are displayed as unavailable with a link to open them in an official browser.

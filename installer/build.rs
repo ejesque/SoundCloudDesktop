@@ -9,9 +9,9 @@ fn main() {
         if icon_path.exists() {
             res.set_icon(icon_path.to_str().unwrap_or("../assets/app_icon.ico"));
         }
-        res.set("ProductName", "SoundCloud Setup");
-        res.set("FileDescription", "SoundCloud Native Windows Installer");
-        res.set("LegalCopyright", "SoundCloud Native Client");
+        res.set("ProductName", "SoundCloudDesktop Setup");
+        res.set("FileDescription", "SoundCloudDesktop Windows Installer");
+        res.set("LegalCopyright", "SoundCloudDesktop");
         let _ = res.compile();
     }
 }

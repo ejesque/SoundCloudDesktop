@@ -2,7 +2,7 @@
 name = "soundcloud-installer"
 version = "0.1.0"
 edition = "2024"
-description = "Native Liquid Glass Windows Installer and Uninstaller for SoundCloud Rust client"
+description = "Liquid Glass Windows Installer and Uninstaller for SoundCloudDesktop"
 
 [dependencies]
 rust-glass = { path = "../vendor/rust-glass" }

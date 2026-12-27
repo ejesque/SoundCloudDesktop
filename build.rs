@@ -12,8 +12,8 @@ fn main() {
     if env::var_os("CARGO_CFG_WINDOWS").is_some() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/app_icon.ico");
-        res.set("ProductName", "SoundCloud");
-        res.set("FileDescription", "SoundCloud Desktop Client");
+        res.set("ProductName", "SoundCloudDesktop");
+        res.set("FileDescription", "SoundCloudDesktop Client");
         res.set("OriginalFilename", "soundcloud-rs.exe");
         res.set("InternalName", "soundcloud-rs");
         if let Err(err) = res.compile() {

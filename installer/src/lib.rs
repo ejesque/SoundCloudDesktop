@@ -12,11 +12,11 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-pub const APP_NAME: &str = "SoundCloud";
+pub const APP_NAME: &str = "SoundCloudDesktop";
 pub const APP_VERSION: &str = "0.1.0";
-pub const APP_PUBLISHER: &str = "SoundCloud Native";
+pub const APP_PUBLISHER: &str = "SoundCloudDesktop";
 pub const UNINSTALL_REG_KEY: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\SoundCloudNative";
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\SoundCloudDesktop";
 
 pub const SC_ORANGE: Color = Color::rgb(1.0, 85.0 / 255.0, 0.0);
 pub const SC_SUCCESS: Color = Color::rgb(34.0 / 255.0, 197.0 / 255.0, 94.0 / 255.0);
@@ -27,16 +27,18 @@ pub static ICON_ICO: &[u8] = include_bytes!("../../assets/app_icon.ico");
 
 pub fn default_install_dir() -> PathBuf {
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        PathBuf::from(local_app).join("Programs").join("SoundCloud")
+        PathBuf::from(local_app)
+            .join("Programs")
+            .join("SoundCloudDesktop")
     } else {
-        PathBuf::from(r"C:\Program Files\SoundCloud")
+        PathBuf::from(r"C:\Program Files\SoundCloudDesktop")
     }
 }
 
 pub fn desktop_shortcut_path() -> Option<PathBuf> {
     std::env::var("USERPROFILE")
         .ok()
-        .map(|p| PathBuf::from(p).join("Desktop").join("SoundCloud.lnk"))
+        .map(|p| PathBuf::from(p).join("Desktop").join("SoundCloudDesktop.lnk"))
 }
 
 pub fn start_menu_dir() -> Option<PathBuf> {
@@ -46,7 +48,7 @@ pub fn start_menu_dir() -> Option<PathBuf> {
             .join("Windows")
             .join("Start Menu")
             .join("Programs")
-            .join("SoundCloud")
+            .join("SoundCloudDesktop")
     })
 }
 
@@ -212,7 +214,7 @@ pub fn create_windows_shortcut(
     Ok(())
 }
 
-/// Registers SoundCloud in Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\SoundCloudNative`
+/// Registers SoundCloudDesktop in Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\SoundCloudDesktop`
 /// so it appears in Windows Settings -> Apps -> Installed Apps with one-click Uninstall.
 pub fn register_windows_uninstall(install_dir: &Path, installed_bytes: u64) -> Result<()> {
     #[cfg(windows)]
@@ -348,13 +350,14 @@ pub fn perform_uninstall(install_dir: &Path, remove_user_data: bool) -> Result<(
     }
 
     if remove_user_data {
-        if let Some(proj) = directories::ProjectDirs::from("com", "SoundCloudNative", "soundcloud-rs")
-        {
-            if let Some(root) = proj.config_dir().parent() {
-                let _ = std::fs::remove_dir_all(root);
-            }
-            if let Some(cache_root) = proj.cache_dir().parent() {
-                let _ = std::fs::remove_dir_all(cache_root);
+        for org in ["SoundCloudDesktop", "SoundCloudNative"] {
+            if let Some(proj) = directories::ProjectDirs::from("com", org, "soundcloud-rs") {
+                if let Some(root) = proj.config_dir().parent() {
+                    let _ = std::fs::remove_dir_all(root);
+                }
+                if let Some(cache_root) = proj.cache_dir().parent() {
+                    let _ = std::fs::remove_dir_all(cache_root);
+                }
             }
         }
     }

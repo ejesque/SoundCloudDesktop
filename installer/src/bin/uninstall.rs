@@ -101,8 +101,8 @@ impl App for UninstallApp {
                     UninstallStage::Confirm => {
                         ui.styled_text(
                             self.t(
-                                "Удалить SoundCloud, встроенный Xray-core и системные ярлыки с этого компьютера?",
-                                "Remove SoundCloud, bundled Xray-core, and system shortcuts from this PC?",
+                                "Удалить SoundCloudDesktop, встроенный Xray-core и системные ярлыки с этого компьютера?",
+                                "Remove SoundCloudDesktop, bundled Xray-core, and system shortcuts from this PC?",
                             ),
                             TextStyle::new(14.0),
                             Color::white(0.86),
@@ -148,8 +148,8 @@ impl App for UninstallApp {
                     UninstallStage::Done => {
                         ui.styled_text(
                             self.t(
-                                "SoundCloud успешно удалён с вашего компьютера.",
-                                "SoundCloud has been uninstalled from your PC.",
+                                "SoundCloudDesktop успешно удалён с вашего компьютера.",
+                                "SoundCloudDesktop has been uninstalled from your PC.",
                             ),
                             TextStyle::new(15.0).weight(Weight::Semibold),
                             SC_SUCCESS,

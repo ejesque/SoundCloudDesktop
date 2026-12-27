@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds the self-contained Windows Installer (`dist\SoundCloud-Setup.exe`)
+    Builds the self-contained Windows Installer (`dist\SoundCloudDesktop-Setup.exe`)
     bundling `soundcloud-rs.exe`, `xray.exe`, `geoip.dat`, `geosite.dat`, and `Uninstall.exe`.
 #>
 $ErrorActionPreference = "Stop"
@@ -49,7 +49,7 @@ try {
     Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
 }
 
-Write-Host "==> 4/4 Building self-contained dist\SoundCloud-Setup.exe..." -ForegroundColor Cyan
+Write-Host "==> 4/4 Building self-contained dist\SoundCloudDesktop-Setup.exe..." -ForegroundColor Cyan
 Push-Location $installerDir
 try {
     cargo build --release --bin setup
@@ -59,8 +59,9 @@ try {
 }
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
-$outExe = Join-Path $distDir "SoundCloud-Setup.exe"
+$outExe = Join-Path $distDir "SoundCloudDesktop-Setup.exe"
 Copy-Item -Force (Join-Path $installerDir "target\release\setup.exe") $outExe
+Remove-Item -Force (Join-Path $distDir "SoundCloud-Setup.exe") -ErrorAction SilentlyContinue
 Remove-Item -Force $payloadZip -ErrorAction SilentlyContinue
 
 $sizeMb = [math]::Round((Get-Item $outExe).Length / 1MB, 2)

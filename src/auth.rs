@@ -1,4 +1,4 @@
-//! Pure-Rust local loopback browser sign-in flow for SoundCloud Native.
+//! Pure-Rust local loopback browser sign-in flow for SoundCloudDesktop.
 //!
 //! Supports two 100% legitimate authentication flows without touching browser profile files
 //! or bypassing any security controls:
@@ -8,7 +8,7 @@
 //!    configured.
 //! 2. **Guided 1-Click Browser Sign-In** (`http://127.0.0.1:<port>/login`): opens a crisp
 //!    local dark-glass page that launches official `https://soundcloud.com/signin`, lets the user
-//!    authorize and return straight to SoundCloud Native with one click, validates CSRF `state`,
+//!    authorize and return straight to SoundCloudDesktop with one click, validates CSRF `state`,
 //!    delivers the cleaned `oauth_token` via channel, and brings the app window to the foreground.
 
 #![allow(dead_code)]
@@ -535,7 +535,7 @@ fn handle_http_request(
                     if lang == Language::Ru {
                         "Неверный параметр безопасности (state). Повторите вход из приложения."
                     } else {
-                        "Security state mismatch. Please restart sign-in from SoundCloud Native."
+                        "Security state mismatch. Please restart sign-in from SoundCloudDesktop."
                     },
                 );
                 write_http_html(stream, "400 Bad Request", &html);
@@ -604,9 +604,9 @@ fn handle_http_request(
                         lang,
                         true,
                         if lang == Language::Ru {
-                            "Вход выполнен! Возвращаемся в SoundCloud Native..."
+                            "Вход выполнен! Возвращаемся в SoundCloudDesktop..."
                         } else {
-                            "Signed in! Returning to SoundCloud Native..."
+                            "Signed in! Returning to SoundCloudDesktop..."
                         },
                     );
                     write_http_html(stream, "200 OK", &html);
@@ -680,9 +680,9 @@ fn handle_http_request(
                 lang,
                 true,
                 if lang == Language::Ru {
-                    "Готово! Возвращаемся в SoundCloud Native. Эту вкладку можно закрыть."
+                    "Готово! Возвращаемся в SoundCloudDesktop. Эту вкладку можно закрыть."
                 } else {
-                    "Authorized! Returning to SoundCloud Native. You can close this tab."
+                    "Authorized! Returning to SoundCloudDesktop. You can close this tab."
                 },
             );
             write_http_html(stream, "200 OK", &html);
@@ -794,14 +794,14 @@ fn render_guided_login_html(lang: Language, state: &str) -> String {
 fn render_guided_login_html_with_error(lang: Language, state: &str, error_msg: &str) -> String {
     let is_ru = lang == Language::Ru;
     let title = if is_ru {
-        "Вход в SoundCloud Native"
+        "Вход в SoundCloudDesktop"
     } else {
-        "Sign in to SoundCloud Native"
+        "Sign in to SoundCloudDesktop"
     };
     let subtitle = if is_ru {
         "Войдите на официальном soundcloud.com и вернитесь в приложение одним нажатием."
     } else {
-        "Sign in on official soundcloud.com and return straight to SoundCloud Native."
+        "Sign in on official soundcloud.com and return straight to SoundCloudDesktop."
     };
     let step1_title = if is_ru {
         "1. Войдите в аккаунт на официальном soundcloud.com"
@@ -824,9 +824,9 @@ fn render_guided_login_html_with_error(lang: Language, state: &str, error_msg: &
         "On the soundcloud.com tab, press F12 → Application → Cookies → https://soundcloud.com → copy the oauth_token value."
     };
     let submit_btn = if is_ru {
-        "Авторизовать и вернуться в SoundCloud Native"
+        "Авторизовать и вернуться в SoundCloudDesktop"
     } else {
-        "Authorize & Return to SoundCloud Native"
+        "Authorize & Return to SoundCloudDesktop"
     };
     let cancel_btn = if is_ru { "Отмена" } else { "Cancel" };
     let error_html = if error_msg.is_empty() {
@@ -948,7 +948,7 @@ fn render_result_html(lang: Language, success: bool, message: &str) -> String {
 <html lang="{lang_code}">
 <head>
 <meta charset="utf-8">
-<title>{heading} — SoundCloud Native</title>
+<title>{heading} — SoundCloudDesktop</title>
 <style>
   body {{
     margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;

@@ -542,4 +542,43 @@ mod tests {
         let rpc = crate::config::DiscordRpcConfig::default();
         assert_eq!(rpc.client_id, crate::discord_rpc::DEFAULT_SOUNDCLOUD_CLIENT_ID);
     }
+
+    #[test]
+    fn ambient_backdrop_has_no_black_band() {
+        use rust_glass::headless::Headless;
+        struct AmbTest;
+        impl App for AmbTest {
+            fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+                let pal = SoundCloudPalette::for_mode(ThemeMode::Dark);
+                apply_glass_theme(ctx, ThemeMode::Dark, true);
+                let palette = [rgb8(170, 128, 120), rgb8(130, 96, 94), rgb8(88, 66, 72)];
+                paint_ambient_backdrop(ctx, &pal, Some(palette), true, true, 0.5, 0.4);
+            }
+        }
+        let mut h = Headless::new(1280, 820, 1.0).expect("headless gpu");
+        let mut app = AmbTest;
+        for _ in 0..90 {
+            h.step(&mut app, 1.0 / 60.0, &[]);
+        }
+        let rgba = h.pixels();
+        let mut dips = 0usize;
+        let mut min_after_bright = 255u8;
+        for y in 200..750 {
+            let mut prev = 0u8;
+            for x in 100..1180 {
+                let idx = (y * 1280 + x) * 4;
+                let r = rgba[idx];
+                let g = rgba[idx + 1];
+                let b = rgba[idx + 2];
+                let a = rgba[idx + 3];
+                if prev >= 12 && r == 0 && g == 0 && b == 0 {
+                    dips += 1;
+                    min_after_bright = min_after_bright.min(a);
+                }
+                prev = r;
+            }
+        }
+        eprintln!("HEADLESS_DIPS={dips}, min_a={min_after_bright}");
+        assert_eq!(dips, 0, "ambient backdrop produced sudden black band!");
+    }
 }

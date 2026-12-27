@@ -119,7 +119,7 @@ fn run_install_steps(
                 &lnk,
                 &app_exe,
                 install_dir,
-                "SoundCloud Native Desktop Client",
+                "SoundCloudDesktop",
                 Some(&app_exe),
             );
         }
@@ -129,17 +129,17 @@ fn run_install_steps(
         report(0.90, "Creating Start Menu shortcuts...");
         if let Some(sm) = start_menu_dir() {
             let _ = create_windows_shortcut(
-                &sm.join("SoundCloud.lnk"),
+                &sm.join("SoundCloudDesktop.lnk"),
                 &app_exe,
                 install_dir,
-                "SoundCloud Native Desktop Client",
+                "SoundCloudDesktop",
                 Some(&app_exe),
             );
             let _ = create_windows_shortcut(
-                &sm.join("Uninstall SoundCloud.lnk"),
+                &sm.join("Uninstall SoundCloudDesktop.lnk"),
                 &uninstall_exe,
                 install_dir,
-                "Uninstall SoundCloud",
+                "Uninstall SoundCloudDesktop",
                 Some(&uninstall_exe),
             );
         }
@@ -243,7 +243,7 @@ impl App for SetupApp {
                         ui.styled_text(
                             self.t(
                                 "Нативный Rust-клиент SoundCloud с Liquid Glass интерфейсом, Go+ аудиодвижком, встроенным Xray-core и шифрованием данных Windows DPAPI.",
-                                "Pure-native Rust SoundCloud desktop client with Liquid Glass UI, Go+ audio engine, bundled Xray-core, and Windows DPAPI encrypted storage.",
+                                "Rust-powered SoundCloudDesktop client with Liquid Glass UI, Go+ audio engine, bundled Xray-core, and Windows DPAPI encrypted storage.",
                             ),
                             TextStyle::new(14.0),
                             Color::white(0.78),
@@ -310,7 +310,7 @@ impl App for SetupApp {
                             .unwrap_or((0.5, String::new()));
                         ui.space(20.0);
                         ui.styled_text(
-                            self.t("Установка SoundCloud...", "Installing SoundCloud..."),
+                            self.t("Установка SoundCloudDesktop...", "Installing SoundCloudDesktop..."),
                             TextStyle::new(16.0).weight(Weight::Semibold),
                             Color::WHITE,
                         );
@@ -343,7 +343,7 @@ impl App for SetupApp {
                             Color::white(0.58),
                         );
                         ui.space(16.0);
-                        let launch_lbl = self.t("Запустить SoundCloud сразу", "Launch SoundCloud now");
+                        let launch_lbl = self.t("Запустить SoundCloudDesktop сразу", "Launch SoundCloudDesktop now");
                         ui.add(
                             Toggle::new(&mut self.launch_after)
                                 .label(launch_lbl)
