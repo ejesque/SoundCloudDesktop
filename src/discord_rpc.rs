@@ -14,6 +14,10 @@ pub const DEFAULT_SOUNDCLOUD_CLIENT_ID: &str = "802958833214423081";
 /// Repository link exposed as a compact "GitHub" button in Discord Rich Presence.
 pub const GITHUB_REPO_URL: &str = "https://github.com/ejesque/SoundCloudDesktop";
 
+/// Public HTTPS URL of our dark squircle app icon (`assets/app_icon.png`) used in Privacy Mode.
+pub const APP_ICON_URL: &str =
+    "https://raw.githubusercontent.com/ejesque/SoundCloudDesktop/main/assets/app_icon.png";
+
 /// Previously shipped broken placeholder ID (HTTP 404 on Discord API) that may still be stored
 /// in existing users' `config.json`. Automatically migrated to [`DEFAULT_SOUNDCLOUD_CLIENT_ID`].
 const LEGACY_INVALID_CLIENT_ID: &str = "1239620031521685605";
@@ -522,8 +526,15 @@ fn build_activity_at(
     activity.insert("type".into(), json!(2));
 
     if cfg.hide_track_details {
-        // Privacy mode: omit track title, artist, cover art, timestamps, and track link —
-        // Discord displays simply "Listening to SoundCloud" plus the GitHub button.
+        // Privacy mode: omit track title, artist, timestamps, and track link —
+        // Discord displays simply "Listening to SoundCloud" with our dark squircle icon + GitHub button.
+        activity.insert(
+            "assets".into(),
+            json!({
+                "large_image": APP_ICON_URL,
+                "large_text": "SoundCloudDesktop",
+            }),
+        );
         activity.insert(
             "buttons".into(),
             json!([
@@ -750,7 +761,8 @@ mod tests {
         assert!(act.get("details").is_none());
         assert!(act.get("state").is_none());
         assert!(act.get("timestamps").is_none());
-        assert!(act.get("assets").is_none());
+        assert_eq!(act["assets"]["large_image"], json!(APP_ICON_URL));
+        assert_eq!(act["assets"]["large_text"], json!("SoundCloudDesktop"));
         assert_eq!(act["buttons"].as_array().unwrap().len(), 1);
         assert_eq!(act["buttons"][0]["label"], json!("GitHub"));
         assert_eq!(act["buttons"][0]["url"], json!(GITHUB_REPO_URL));

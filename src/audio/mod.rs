@@ -134,6 +134,10 @@ impl AudioEngine {
         self.shared.set_muted(muted);
     }
 
+    pub fn set_equalizer(&self, enabled: bool, bands_db: [f32; crate::config::EQ_BAND_COUNT]) {
+        self.shared.set_equalizer(enabled, bands_db);
+    }
+
     pub fn toggle_play_pause(&self) -> bool {
         let current = self.status.read().clone();
         match current {

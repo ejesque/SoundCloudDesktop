@@ -9,7 +9,7 @@
 [![Release](https://img.shields.io/github/v/release/ejesque/SoundCloudDesktop?color=FF5500&label=Download)](https://github.com/ejesque/SoundCloudDesktop/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-2024-black?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?logo=windows)](https://github.com/ejesque/SoundCloudDesktop/releases)
-[![Tests](https://img.shields.io/badge/Tests-62%20passing-22C55E)](#building-from-source)
+[![Tests](https://img.shields.io/badge/Tests-63%20passing-22C55E)](#building-from-source)
 
 [Installation](#installation) • [Features](#features) • [Screenshots](#screenshots) • [Security](#security-and-encryption) • [Architecture](#architecture) • [Building from source](#building-from-source) • [Shortcuts](#keyboard-shortcuts)
 
@@ -21,7 +21,7 @@ SoundCloudDesktop renders its entire client interface directly on the GPU via `w
 
 - **Pure-Rust GPU Liquid Glass UI** — Rendered natively with `wgpu`, `winit`, and `cosmic-text` via an audited vendored `rust-glass` toolkit (`vendor/rust-glass`). Tab bars and segmented controls use cursor-draggable refractive glass lenses with spring physics.
 - **Complete SoundCloud Experience** — Home (`/mixed-selections`, Recently Played, More of what you like, Made for you), Following Feed, Library (Overview, Likes, Playlists, Albums, Stations, Following, History), Artist Profiles with banner artwork, Search with filters, Track & Playlist pages, Activity, and a floating Next-Up queue drawer.
-- **Lock-Free Audio & Go+ Streaming** — Single-decoder continuous HLS playback (`ChannelMediaSource`), 6-second `rtrb` SPSC ring buffer, stateful stereo resampling, Go+ HQ 256k AAC priority, and native RustCrypto `AES-128-CBC` / `AES-128-CTR` decryption.
+- **Lock-Free Audio, 8-Band Equalizer & Go+ Streaming** — Single-decoder continuous HLS playback (`ChannelMediaSource`), 6-second `rtrb` SPSC ring buffer, real-time lock-free 8-band parametric biquad equalizer with presets (`Flat`, `Bass Boost`, `Electronic`, `Hip-Hop`, `Vocal`, `Rock`, `Acoustic`, `Late Night`), Go+ HQ 256k AAC priority, and native RustCrypto `AES-128-CBC` / `AES-128-CTR` decryption.
 - **Beat-Reactive OLED Backdrop** — Real-time 140 Hz low-pass bass and beat-onset detector gently animates cover-art color pools across the `#000000` OLED canvas (toggleable in Settings).
 - **Direct In-App Sign-In** — Click **Sign in** to log in directly inside the app on official `soundcloud.com/signin` (email/password, Google, Apple, Facebook, and 2FA all supported) with zero manual cookie copying and no local HTTP server. Automatically routes through the app's active Xray/SOCKS5 or custom proxy.
 - **Hardware-Bound Encrypted Vault** — Account tokens and proxy configurations are encrypted with Windows DPAPI + machine hardware entropy (`config.scv`).
@@ -120,7 +120,7 @@ SoundCloudDesktop/
 ### Test and build the client
 
 ```powershell
-# Run the full test suite (62 tests) with warnings denied
+# Run the full test suite (63 tests) with warnings denied
 $env:RUSTFLAGS = "-D warnings"
 cargo test --workspace
 

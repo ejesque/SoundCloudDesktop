@@ -249,6 +249,7 @@ impl SoundCloudApp {
         .expect("Failed to initialize HTTP client");
 
         let audio = AudioEngine::new(client.clone(), rt.clone(), config.volume, config.muted);
+        audio.set_equalizer(config.equalizer.enabled, config.equalizer.bands_db);
         let discord = DiscordRpcHandle::spawn(config.discord_rpc.clone());
         let images = ImageCache::new(client.clone(), rt.clone());
         let (tx, rx) = unbounded();
@@ -1890,6 +1891,10 @@ impl SoundCloudApp {
                             snap.duration_secs,
                         );
                     }
+                }
+                AppAction::UpdateEqualizer => {
+                    self.audio
+                        .set_equalizer(self.config.equalizer.enabled, self.config.equalizer.bands_db);
                 }
                 AppAction::ClearImageCache => {
                     let n = self.images.clear_cache(ctx);

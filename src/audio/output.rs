@@ -1,3 +1,4 @@
+use crate::config::{EQ_BAND_COUNT, EQ_FREQUENCIES_HZ};
 use anyhow::{Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream};
@@ -40,6 +41,10 @@ pub struct AudioSharedBuffer {
     /// Target volume (0.0..=1.0) stored as f32 bits.
     volume_bits: AtomicU32,
     muted: AtomicBool,
+    /// Lock-free 8-band parametric equalizer state read by the audio callback.
+    eq_enabled: AtomicBool,
+    eq_gains_bits: [AtomicU32; EQ_BAND_COUNT],
+    eq_generation: AtomicU64,
     /// Number of stereo frames actually rendered to the audio device since the start of the current track/seek.
     played_frames: AtomicU64,
     /// Base offset in milliseconds (updated on seek).
@@ -50,6 +55,140 @@ pub struct AudioSharedBuffer {
     bass_bits: AtomicU32,
     /// Sharp-attack / smooth-decay beat onset impulse (0.0..=1.0) stored as f32 bits.
     beat_bits: AtomicU32,
+}
+
+#[derive(Clone, Copy)]
+struct StereoBiquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1_l: f32,
+    z2_l: f32,
+    z1_r: f32,
+    z2_r: f32,
+    active: bool,
+}
+
+impl Default for StereoBiquad {
+    fn default() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1_l: 0.0,
+            z2_l: 0.0,
+            z1_r: 0.0,
+            z2_r: 0.0,
+            active: false,
+        }
+    }
+}
+
+impl StereoBiquad {
+    fn configure(&mut self, band_idx: usize, freq_hz: f32, gain_db: f32, sample_rate: f32) {
+        let g = gain_db.clamp(-12.0, 12.0);
+        if g.abs() < 0.05 {
+            self.b0 = 1.0;
+            self.b1 = 0.0;
+            self.b2 = 0.0;
+            self.a1 = 0.0;
+            self.a2 = 0.0;
+            self.active = false;
+            return;
+        }
+
+        let nyquist_safe = (sample_rate * 0.45).max(1000.0);
+        let f0 = freq_hz.clamp(20.0, nyquist_safe);
+        let w0 = 2.0 * std::f32::consts::PI * f0 / sample_rate.max(8000.0);
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let a = 10.0_f32.powf(g / 40.0);
+
+        let (b0, b1, b2, a0, a1, a2) = if band_idx == 0 {
+            // Low-shelf filter for 60 Hz sub-bass band (RBJ Cookbook, S = 1.0)
+            let sqrt_a = a.sqrt();
+            let alpha = sin_w0 * 0.5 * std::f32::consts::SQRT_2;
+            (
+                a * ((a + 1.0) - (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha),
+                2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0),
+                a * ((a + 1.0) - (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha),
+                (a + 1.0) + (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha,
+                -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0),
+                (a + 1.0) + (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha,
+            )
+        } else if band_idx + 1 == EQ_BAND_COUNT {
+            // High-shelf filter for 16 kHz air/treble band
+            let sqrt_a = a.sqrt();
+            let alpha = sin_w0 * 0.5 * std::f32::consts::SQRT_2;
+            (
+                a * ((a + 1.0) + (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha),
+                -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0),
+                a * ((a + 1.0) + (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha),
+                (a + 1.0) - (a - 1.0) * cos_w0 + 2.0 * sqrt_a * alpha,
+                2.0 * ((a - 1.0) - (a + 1.0) * cos_w0),
+                (a + 1.0) - (a - 1.0) * cos_w0 - 2.0 * sqrt_a * alpha,
+            )
+        } else {
+            // Peaking EQ filter for middle octave bands (Q = 1.41)
+            let q = 1.41_f32;
+            let alpha = sin_w0 / (2.0 * q);
+            (
+                1.0 + alpha * a,
+                -2.0 * cos_w0,
+                1.0 - alpha * a,
+                1.0 + alpha / a,
+                -2.0 * cos_w0,
+                1.0 - alpha / a,
+            )
+        };
+
+        let inv_a0 = 1.0 / a0.max(1e-6);
+        self.b0 = b0 * inv_a0;
+        self.b1 = b1 * inv_a0;
+        self.b2 = b2 * inv_a0;
+        self.a1 = a1 * inv_a0;
+        self.a2 = a2 * inv_a0;
+        self.active = true;
+    }
+
+    #[inline(always)]
+    fn process_stereo(&mut self, l: f32, r: f32) -> (f32, f32) {
+        if !self.active {
+            return (l, r);
+        }
+        // Direct Form II Transposed — numerically stable in f32 with zero allocations
+        let out_l = self.b0 * l + self.z1_l;
+        self.z1_l = self.b1 * l - self.a1 * out_l + self.z2_l;
+        self.z2_l = self.b2 * l - self.a2 * out_l;
+
+        let out_r = self.b0 * r + self.z1_r;
+        self.z1_r = self.b1 * r - self.a1 * out_r + self.z2_r;
+        self.z2_r = self.b2 * r - self.a2 * out_r;
+        (out_l, out_r)
+    }
+
+    fn reset_state(&mut self) {
+        self.z1_l = 0.0;
+        self.z2_l = 0.0;
+        self.z1_r = 0.0;
+        self.z2_r = 0.0;
+    }
+}
+
+#[inline(always)]
+fn soft_limit(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 0.92 {
+        x
+    } else {
+        // Gentle tanh soft-knee above 0.92 so +12 dB EQ boosts stay punchy without harsh clipping
+        let excess = (ax - 0.92) / 0.08;
+        x.signum() * (0.92 + 0.08 * excess.tanh())
+    }
 }
 
 /// Real-time consumer half exclusively owned by the CPAL audio callback (or unit tests).
@@ -67,6 +206,10 @@ pub struct AudioConsumer {
     /// Last output stereo sample for clickless soft fade-out on underrun or pause.
     last_l: f32,
     last_r: f32,
+    /// Local 8-band stereo biquad equalizer filters.
+    eq_filters: [StereoBiquad; EQ_BAND_COUNT],
+    eq_applied_gen: u64,
+    eq_active: bool,
     /// Local smoothed audio meter level.
     smoothed_level: f32,
     /// 1-pole low-pass filter state (~140Hz cutoff) for real-time sub-bass/kick extraction.
@@ -107,6 +250,9 @@ impl AudioSharedBuffer {
             finished: AtomicBool::new(false),
             volume_bits: AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()),
             muted: AtomicBool::new(muted),
+            eq_enabled: AtomicBool::new(false),
+            eq_gains_bits: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+            eq_generation: AtomicU64::new(0),
             played_frames: AtomicU64::new(0),
             base_offset_ms: AtomicU64::new(0),
             level_bits: AtomicU32::new(0.0f32.to_bits()),
@@ -122,6 +268,9 @@ impl AudioSharedBuffer {
             underrun_gain: 0.0,
             last_l: 0.0,
             last_r: 0.0,
+            eq_filters: [StereoBiquad::default(); EQ_BAND_COUNT],
+            eq_applied_gen: 0,
+            eq_active: false,
             smoothed_level: 0.0,
             lp_state: 0.0,
             smoothed_bass: 0.0,
@@ -152,6 +301,9 @@ impl AudioSharedBuffer {
             finished: AtomicBool::new(false),
             volume_bits: AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()),
             muted: AtomicBool::new(muted),
+            eq_enabled: AtomicBool::new(false),
+            eq_gains_bits: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+            eq_generation: AtomicU64::new(0),
             played_frames: AtomicU64::new(0),
             base_offset_ms: AtomicU64::new(0),
             level_bits: AtomicU32::new(0.0f32.to_bits()),
@@ -171,6 +323,15 @@ impl AudioSharedBuffer {
 
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// Updates the 8-band parametric equalizer atomically (lock-free on the audio callback thread).
+    pub fn set_equalizer(&self, enabled: bool, bands_db: [f32; EQ_BAND_COUNT]) {
+        self.eq_enabled.store(enabled, Ordering::Relaxed);
+        for (slot, &g) in self.eq_gains_bits.iter().zip(bands_db.iter()) {
+            slot.store(g.clamp(-12.0, 12.0).to_bits(), Ordering::Relaxed);
+        }
+        self.eq_generation.fetch_add(1, Ordering::Release);
     }
 
     #[allow(dead_code)]
@@ -343,6 +504,22 @@ impl AudioConsumer {
         };
 
         let sample_rate = self.shared.output_sample_rate.max(1) as f32;
+
+        // Recompute 8-band biquad filter coefficients ONLY when UI updates EQ settings.
+        let eq_gen = self.shared.eq_generation.load(Ordering::Acquire);
+        if eq_gen != self.eq_applied_gen {
+            self.eq_applied_gen = eq_gen;
+            let was_active = self.eq_active;
+            self.eq_active = self.shared.eq_enabled.load(Ordering::Relaxed);
+            for i in 0..EQ_BAND_COUNT {
+                let db = f32::from_bits(self.shared.eq_gains_bits[i].load(Ordering::Relaxed));
+                self.eq_filters[i].configure(i, EQ_FREQUENCIES_HZ[i], db, sample_rate);
+                if !self.eq_active && was_active {
+                    self.eq_filters[i].reset_state();
+                }
+            }
+        }
+
         let gain_ramp_step = 1.0 / (sample_rate * 0.015); // 15ms smooth volume/play ramp
         let resume_ramp_step = 1.0 / (sample_rate * 0.005); // 5ms soft fade-in after underrun
         let underrun_decay = (-1.0_f32 / (sample_rate * 0.002)).exp(); // ~2ms smooth exponential decay
@@ -370,14 +547,22 @@ impl AudioConsumer {
                     self.underrun_gain = (self.underrun_gain + resume_ramp_step).min(1.0);
                 }
 
-                let raw_l = self.consumer.pop().unwrap_or(0.0);
-                let raw_r = self.consumer.pop().unwrap_or(0.0);
+                let mut raw_l = self.consumer.pop().unwrap_or(0.0);
+                let mut raw_r = self.consumer.pop().unwrap_or(0.0);
                 self.local_read += 2;
                 frames_consumed += 1;
 
+                if self.eq_active {
+                    for bq in &mut self.eq_filters {
+                        let (fl, fr) = bq.process_stereo(raw_l, raw_r);
+                        raw_l = fl;
+                        raw_r = fr;
+                    }
+                }
+
                 let eff_gain = self.current_gain * self.underrun_gain;
-                let l = (raw_l * eff_gain).clamp(-1.0, 1.0);
-                let r = (raw_r * eff_gain).clamp(-1.0, 1.0);
+                let l = soft_limit(raw_l * eff_gain);
+                let r = soft_limit(raw_r * eff_gain);
                 self.last_l = l;
                 self.last_r = r;
                 (l, r)
@@ -786,5 +971,47 @@ mod tests {
             "beat_pulse did not decay when paused: {}",
             shared.beat_pulse()
         );
+    }
+
+    #[test]
+    fn eight_band_equalizer_boosts_low_frequency_sine_without_clipping() {
+        let rate = 48_000u32;
+        let frames = 4800usize; // 100ms
+        let mut sine_60hz = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = (2.0 * std::f32::consts::PI * 60.0 * (i as f32) / (rate as f32)).sin() * 0.25;
+            sine_60hz.push(s);
+            sine_60hz.push(s);
+        }
+
+        // Baseline: EQ disabled
+        let (sh_flat, mut c_flat) = AudioSharedBuffer::create_pair(rate, 1.0, false);
+        sh_flat.try_push_stereo_samples(&sine_60hz);
+        sh_flat.set_playing(true);
+        let mut out_flat = vec![0.0f32; frames * 2];
+        c_flat.fill_output(&mut out_flat, 2);
+        let rms_flat: f32 = (out_flat[2400..].iter().map(|x| x * x).sum::<f32>()
+            / (out_flat.len() - 2400) as f32)
+            .sqrt();
+
+        // Boosted: +9 dB on band 0 (60 Hz low-shelf)
+        let (sh_eq, mut c_eq) = AudioSharedBuffer::create_pair(rate, 1.0, false);
+        sh_eq.set_equalizer(true, [9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        sh_eq.try_push_stereo_samples(&sine_60hz);
+        sh_eq.set_playing(true);
+        let mut out_eq = vec![0.0f32; frames * 2];
+        c_eq.fill_output(&mut out_eq, 2);
+        let rms_eq: f32 = (out_eq[2400..].iter().map(|x| x * x).sum::<f32>()
+            / (out_eq.len() - 2400) as f32)
+            .sqrt();
+
+        // At the low-shelf corner frequency (60 Hz), RBJ low-shelf +9 dB yields +4.5 dB (~1.68x RMS)
+        assert!(
+            rms_eq > rms_flat * 1.55,
+            "60Hz +9dB shelf should boost RMS by ~+4.5dB at corner (flat={rms_flat:.4}, eq={rms_eq:.4})"
+        );
+        for &s in &out_eq {
+            assert!(s.is_finite() && s.abs() <= 1.0, "EQ output out of [-1, 1]: {s}");
+        }
     }
 }

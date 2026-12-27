@@ -34,6 +34,103 @@ pub enum WaveformStyle {
     ClassicBars,
 }
 
+pub const EQ_BAND_COUNT: usize = 8;
+pub const EQ_FREQUENCIES_HZ: [f32; EQ_BAND_COUNT] =
+    [60.0, 150.0, 400.0, 1000.0, 2400.0, 6000.0, 12000.0, 16000.0];
+pub const EQ_BAND_LABELS: [&str; EQ_BAND_COUNT] =
+    ["60", "150", "400", "1K", "2.4K", "6K", "12K", "16K"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EqualizerPreset {
+    #[default]
+    Flat,
+    BassBoost,
+    Electronic,
+    HipHop,
+    Vocal,
+    Rock,
+    Acoustic,
+    LateNight,
+    Custom,
+}
+
+impl EqualizerPreset {
+    pub const BUILTIN: [Self; 8] = [
+        Self::Flat,
+        Self::BassBoost,
+        Self::Electronic,
+        Self::HipHop,
+        Self::Vocal,
+        Self::Rock,
+        Self::Acoustic,
+        Self::LateNight,
+    ];
+
+    pub fn gains_db(self) -> Option<[f32; EQ_BAND_COUNT]> {
+        match self {
+            Self::Flat => Some([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            Self::BassBoost => Some([6.0, 4.5, 2.0, 0.0, -0.5, 0.0, 1.0, 1.5]),
+            Self::Electronic => Some([4.5, 3.5, 0.5, -1.0, 1.5, 3.5, 4.0, 3.0]),
+            Self::HipHop => Some([5.5, 4.0, 1.5, -0.5, 0.5, 1.5, 2.0, 1.0]),
+            Self::Vocal => Some([-2.0, -1.0, 1.5, 4.0, 4.5, 2.5, 0.5, -0.5]),
+            Self::Rock => Some([3.5, 2.0, -1.0, 0.5, 2.5, 4.0, 3.5, 2.0]),
+            Self::Acoustic => Some([1.5, 2.0, 1.5, 1.0, 2.0, 2.5, 2.0, 1.0]),
+            Self::LateNight => Some([3.0, 2.0, 0.0, 1.0, 0.5, -1.0, -2.5, -3.5]),
+            Self::Custom => None,
+        }
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Flat, Language::Ru) => "Ровный",
+            (Self::Flat, Language::En) => "Flat",
+            (Self::BassBoost, Language::Ru) => "Бас",
+            (Self::BassBoost, Language::En) => "Bass Boost",
+            (Self::Electronic, Language::Ru) => "Электроника",
+            (Self::Electronic, Language::En) => "Electronic",
+            (Self::HipHop, Language::Ru) => "Хип-хоп",
+            (Self::HipHop, Language::En) => "Hip-Hop",
+            (Self::Vocal, Language::Ru) => "Вокал",
+            (Self::Vocal, Language::En) => "Vocal",
+            (Self::Rock, Language::Ru) => "Рок",
+            (Self::Rock, Language::En) => "Rock",
+            (Self::Acoustic, Language::Ru) => "Акустика",
+            (Self::Acoustic, Language::En) => "Acoustic",
+            (Self::LateNight, Language::Ru) => "Ночной",
+            (Self::LateNight, Language::En) => "Late Night",
+            (Self::Custom, Language::Ru) => "Свой",
+            (Self::Custom, Language::En) => "Custom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EqualizerConfig {
+    pub enabled: bool,
+    pub preset: EqualizerPreset,
+    pub bands_db: [f32; EQ_BAND_COUNT],
+}
+
+impl Default for EqualizerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: EqualizerPreset::Flat,
+            bands_db: [0.0; EQ_BAND_COUNT],
+        }
+    }
+}
+
+impl EqualizerConfig {
+    pub fn apply_preset(&mut self, preset: EqualizerPreset) {
+        self.preset = preset;
+        if let Some(gains) = preset.gains_db() {
+            self.bands_db = gains;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiscordRpcConfig {
@@ -343,6 +440,7 @@ pub struct AppConfig {
     pub waveform_style: WaveformStyle,
     pub volume: f32,
     pub muted: bool,
+    pub equalizer: EqualizerConfig,
     pub include_reposts_in_feed: bool,
     pub discord_rpc: DiscordRpcConfig,
     pub proxy: ProxyConfig,
@@ -368,6 +466,7 @@ impl Default for AppConfig {
             waveform_style: WaveformStyle::Mirrored,
             volume: 0.8,
             muted: false,
+            equalizer: EqualizerConfig::default(),
             include_reposts_in_feed: true,
             discord_rpc: DiscordRpcConfig::default(),
             proxy: ProxyConfig::default(),

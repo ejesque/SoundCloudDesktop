@@ -377,7 +377,7 @@ pub fn show_player_bar(
                 }
             });
 
-            // 3. Center zone: Recessed Dark Contrast Trough + Native Liquid Glass Slider
+            // 3. Center zone: Smoked Darkened Liquid Glass Capsule + Native Liquid Glass Slider
             // Centered symmetrically between the Left transport cluster and Right track/volume cluster!
             let center_min_x = left_max_x + 16.0;
             let center_max_x = (right_min_x - 16.0).max(center_min_x + 160.0);
@@ -393,8 +393,28 @@ pub fn show_player_bar(
                 vec2(trough_w, trough_h),
             );
 
-            let trough_bg = rgba8(4, 4, 6, 230); // #040406 at ~90% opacity
-            let trough_border = rgba8(255, 255, 255, 16);
+            let trough_glass_mat = Material {
+                refraction: 12.0,
+                depth: 10.0,
+                blur: 14.0,
+                rim: if pal.is_dark { 0.16 } else { 0.24 },
+                rim_base: if pal.is_dark { 0.06 } else { 0.10 },
+                rim_width: 0.72,
+                inner_glow: 0.04,
+                dark_range: (0.01, 0.14),
+                tint: Some(if pal.is_dark {
+                    Color::rgba(0.012, 0.012, 0.018, 0.62)
+                } else {
+                    Color::rgba(0.04, 0.04, 0.06, 0.48)
+                }),
+                tint_follow: 0.18,
+                ..Material::REGULAR
+            };
+            let trough_border = if pal.is_dark {
+                rgba8(255, 255, 255, 16)
+            } else {
+                rgba8(0, 0, 0, 22)
+            };
 
             let has_dur = audio.duration_secs > 0.1;
             let live_frac = if has_dur {
@@ -419,15 +439,12 @@ pub fn show_player_bar(
             let pos_layout = ui.layout_text(&pos_str, &style_small_bold());
             let dur_layout = ui.layout_text(&dur_str, &style_small());
 
+            let trough_glass_id = ui.make_id("sc_player_progress_glass");
+            let mut trough_glass = Glass::new(trough_rect, Corner::Capsule, trough_glass_mat);
+            ui.ctx.prepare_glass(trough_glass_id, &mut trough_glass, false);
             {
                 let mut p = ui.painter();
-                p.shadow(
-                    trough_rect.translate(vec2(0.0, 1.5)),
-                    Corner::Capsule,
-                    8.0,
-                    Color::black(0.42),
-                );
-                p.fill(trough_rect, Corner::Capsule, trough_bg);
+                p.glass(&trough_glass);
                 p.stroke(trough_rect, Corner::Capsule, 1.0, trough_border);
             }
 

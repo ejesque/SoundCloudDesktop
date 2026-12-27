@@ -1,5 +1,8 @@
 use crate::assets::{Assets, Icon as AppIcon};
-use crate::config::{AppConfig, AudioQuality, Language, ThemeMode, WaveformStyle};
+use crate::config::{
+    AppConfig, AudioQuality, EQ_BAND_COUNT, EQ_BAND_LABELS, EqualizerPreset, Language, ThemeMode,
+    WaveformStyle,
+};
 use crate::discord_rpc::{DEFAULT_SOUNDCLOUD_CLIENT_ID, DiscordRpcStatus};
 use crate::i18n::I18n;
 use crate::image_cache::ImageCache;
@@ -1375,6 +1378,273 @@ pub fn show_settings_view(
         });
         if audio_toggles_changed {
             config.save();
+        }
+
+        section_spacer(ui, pal);
+
+        // =====================================================================
+        // 3b. 8-Band Parametric Audio Equalizer with Presets
+        // =====================================================================
+        let mut eq_changed = false;
+        let eq_hdr_r = ui.allocate(vec2(col_w, 30.0));
+        ui.row_in_rect("eq_hdr_row", eq_hdr_r, |ui| {
+            ui.spacing = 10.0;
+            static_text(
+                ui,
+                i18n.t("Эквалайзер (8 полос)", "Equalizer (8-band)"),
+                style_heading(),
+                pal.text_primary,
+            );
+            if config.equalizer.preset == EqualizerPreset::Custom {
+                static_text(
+                    ui,
+                    &format!("· {}", EqualizerPreset::Custom.label(i18n.lang)),
+                    style_small_bold(),
+                    SC_ORANGE,
+                );
+            }
+            ui.spacer();
+            if config.equalizer.preset != EqualizerPreset::Flat
+                || config.equalizer.bands_db.iter().any(|g| g.abs() > 0.05)
+            {
+                if clickable_text(
+                    ui,
+                    i18n.t("Сбросить", "Reset"),
+                    style_small_bold(),
+                    pal.text_secondary,
+                    Some(SC_ORANGE),
+                    true,
+                )
+                .clicked
+                {
+                    config.equalizer.apply_preset(EqualizerPreset::Flat);
+                    eq_changed = true;
+                }
+            }
+            let eq_toggle = ui.add(
+                Toggle::new(&mut config.equalizer.enabled)
+                    .tint(SC_ORANGE)
+                    .scale(0.86),
+            );
+            if eq_toggle.changed {
+                eq_changed = true;
+            }
+        });
+        ui.space(8.0);
+
+        // 2 rows x 4 preset Liquid Glass buttons (crisp, zero crowding!)
+        for row_presets in EqualizerPreset::BUILTIN.chunks(4) {
+            ui.horizontal(|ui| {
+                ui.spacing = 8.0;
+                for &preset in row_presets {
+                    let selected = config.equalizer.preset == preset && config.equalizer.enabled;
+                    let btn = if selected {
+                        Button::new(preset.label(i18n.lang)).prominent().small()
+                    } else {
+                        Button::new(preset.label(i18n.lang)).small()
+                    };
+                    let resp = ui.add(btn);
+                    if resp.hovered {
+                        ui.ctx.set_cursor_pointer();
+                    }
+                    if resp.clicked {
+                        config.equalizer.apply_preset(preset);
+                        if preset != EqualizerPreset::Flat {
+                            config.equalizer.enabled = true;
+                        }
+                        eq_changed = true;
+                    }
+                }
+            });
+            ui.space(6.0);
+        }
+
+        ui.space(4.0);
+
+        // Smoked Liquid Glass 8-Band Interactive Vertical EQ Graph & Sliders
+        ui.glass_panel(glass_card_material(pal.is_dark), |ui| {
+            let panel_w = ui.available_width();
+            let graph_h = 186.0;
+            let eq_rect = ui.allocate(vec2(panel_w, graph_h));
+
+            let pad_left = 36.0;
+            let pad_right = 14.0;
+            let top_label_h = 20.0;
+            let bot_label_h = 22.0;
+            let track_top = eq_rect.min.y + top_label_h + 6.0;
+            let track_bot = eq_rect.max.y - bot_label_h - 6.0;
+            let track_h = (track_bot - track_top).max(60.0);
+            let zero_y = track_top + track_h * 0.5;
+            let plot_w = (eq_rect.width() - pad_left - pad_right).max(120.0);
+            let step_x = plot_w / (EQ_BAND_COUNT as f32);
+
+            let active = config.equalizer.enabled;
+            let active_orange = if active {
+                SC_ORANGE
+            } else {
+                pal.text_muted.alpha(0.55)
+            };
+
+            // 1. Horizontal dB guide lines (+12, 0, -12)
+            let guides = [("+12", track_top, 0.08), ("0 dB", zero_y, 0.18), ("-12", track_bot, 0.08)];
+            for (lbl, gy, alpha) in guides {
+                let gl = ui.layout_text(lbl, &style_small());
+                let mut p = ui.painter();
+                p.line(
+                    vec2(eq_rect.min.x + pad_left, gy),
+                    vec2(eq_rect.max.x - pad_right, gy),
+                    1.0,
+                    if pal.is_dark {
+                        Color::white(alpha)
+                    } else {
+                        Color::black(alpha)
+                    },
+                );
+                p.text(
+                    vec2(eq_rect.min.x + 2.0, gy - gl.size.y * 0.5),
+                    &gl,
+                    pal.text_muted,
+                );
+            }
+
+            // 2. Handle interaction for all 8 vertical bands first so the connecting curve is 100% live
+            let mut centers = [Vec2::ZERO; EQ_BAND_COUNT];
+            let mut hovered_band: Option<usize> = None;
+            for i in 0..EQ_BAND_COUNT {
+                let cx = eq_rect.min.x + pad_left + step_x * (i as f32 + 0.5);
+                let hit_r = Rect::from_min_size(
+                    vec2(cx - step_x * 0.45, track_top - 10.0),
+                    vec2(step_x * 0.90, track_h + 20.0),
+                );
+                let resp = ui.interact(ui.make_id(("eq_band_slider", i)), hit_r, Sense::Drag);
+                if resp.hovered || resp.held {
+                    hovered_band = Some(i);
+                    ui.ctx.set_cursor_pointer();
+                }
+                if resp.double_clicked {
+                    config.equalizer.bands_db[i] = 0.0;
+                    config.equalizer.preset = EqualizerPreset::Custom;
+                    config.equalizer.enabled = true;
+                    eq_changed = true;
+                } else if resp.held {
+                    if let Some(ptr) = resp.pointer {
+                        let norm = ((zero_y - ptr.y) / (track_h * 0.5)).clamp(-1.0, 1.0);
+                        // Snap to 0.5 dB increments for crisp tactile control
+                        let snapped = (norm * 24.0).round() * 0.5;
+                        if (config.equalizer.bands_db[i] - snapped).abs() > 0.01 {
+                            config.equalizer.bands_db[i] = snapped;
+                            config.equalizer.preset = EqualizerPreset::Custom;
+                            config.equalizer.enabled = true;
+                            eq_changed = true;
+                        }
+                    }
+                }
+                let g = config.equalizer.bands_db[i].clamp(-12.0, 12.0);
+                let knob_y = zero_y - (g / 12.0) * (track_h * 0.5);
+                centers[i] = vec2(cx, knob_y);
+            }
+
+            // 3. Smooth response curve connecting the 8 EQ points
+            {
+                let mut p = ui.painter();
+                for i in 0..(EQ_BAND_COUNT - 1) {
+                    let a = centers[i];
+                    let b = centers[i + 1];
+                    // 4-step smooth cosine interpolation between adjacent bands
+                    let mut prev = a;
+                    for s in 1..=4 {
+                        let t = s as f32 / 4.0;
+                        let mu = (1.0 - (t * std::f32::consts::PI).cos()) * 0.5;
+                        let pt = vec2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * mu);
+                        p.line(prev, pt, 2.0, active_orange.alpha(0.62));
+                        prev = pt;
+                    }
+                }
+            }
+
+            // 4. Vertical rails, active orange fills, Liquid Glass-style glowing knobs, dB & Hz labels
+            for i in 0..EQ_BAND_COUNT {
+                let c = centers[i];
+                let g = config.equalizer.bands_db[i].clamp(-12.0, 12.0);
+                let is_hov = hovered_band == Some(i);
+                let rail_r = Rect::from_min_size(vec2(c.x - 2.0, track_top), vec2(4.0, track_h));
+                let fill_top = c.y.min(zero_y);
+                let fill_bot = c.y.max(zero_y);
+                let fill_r = Rect::from_min_size(
+                    vec2(c.x - 2.0, fill_top),
+                    vec2(4.0, (fill_bot - fill_top).max(1.0)),
+                );
+
+                let db_txt = if g > 0.05 {
+                    format!("+{:.1}", g)
+                } else if g < -0.05 {
+                    format!("{:.1}", g)
+                } else {
+                    "0.0".to_string()
+                };
+                let db_layout = ui.layout_text(&db_txt, &style_small());
+                let hz_layout = ui.layout_text(EQ_BAND_LABELS[i], &style_small_bold());
+
+                let mut p = ui.painter();
+                p.fill(
+                    rail_r,
+                    Corner::Capsule,
+                    if pal.is_dark {
+                        Color::white(0.10)
+                    } else {
+                        Color::black(0.10)
+                    },
+                );
+                if g.abs() > 0.05 {
+                    p.fill(fill_r, Corner::Capsule, active_orange);
+                }
+
+                let knob_d = if is_hov { 15.0 } else { 13.0 };
+                let knob_r = Rect::from_center_size(c, Vec2::splat(knob_d));
+                if active {
+                    p.shadow(knob_r, Corner::Capsule, 6.0, SC_ORANGE.alpha(if is_hov { 0.55 } else { 0.28 }));
+                }
+                p.fill(
+                    knob_r,
+                    Corner::Capsule,
+                    if is_hov && active {
+                        SC_ORANGE
+                    } else if active {
+                        Color::WHITE
+                    } else {
+                        pal.text_muted
+                    },
+                );
+                p.stroke(knob_r, Corner::Capsule, 1.5, active_orange);
+
+                // Top dB readout & bottom frequency label
+                p.text(
+                    vec2(c.x - db_layout.size.x * 0.5, eq_rect.min.y + 2.0),
+                    &db_layout,
+                    if is_hov || (active && g.abs() > 0.05) {
+                        SC_ORANGE
+                    } else {
+                        pal.text_muted
+                    },
+                );
+                p.text(
+                    vec2(
+                        c.x - hz_layout.size.x * 0.5,
+                        eq_rect.max.y - hz_layout.size.y - 2.0,
+                    ),
+                    &hz_layout,
+                    if is_hov {
+                        pal.text_primary
+                    } else {
+                        pal.text_secondary
+                    },
+                );
+            }
+        });
+
+        if eq_changed {
+            config.save();
+            actions.push(AppAction::UpdateEqualizer);
         }
 
         section_spacer(ui, pal);
