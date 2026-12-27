@@ -11,6 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// `https://discord.com/api/v10/applications/802958833214423081/rpc` -> `"name": "SoundCloud"`).
 pub const DEFAULT_SOUNDCLOUD_CLIENT_ID: &str = "802958833214423081";
 
+/// Repository link exposed as a compact "GitHub" button in Discord Rich Presence.
+pub const GITHUB_REPO_URL: &str = "https://github.com/ejesque/SoundCloudDesktop";
+
 /// Previously shipped broken placeholder ID (HTTP 404 on Discord API) that may still be stored
 /// in existing users' `config.json`. Automatically migrated to [`DEFAULT_SOUNDCLOUD_CLIENT_ID`].
 const LEGACY_INVALID_CLIENT_ID: &str = "1239620031521685605";
@@ -514,6 +517,25 @@ fn build_activity_at(
         return None;
     }
 
+    let mut activity = serde_json::Map::new();
+    // Activity type 2 = Listening to SoundCloud
+    activity.insert("type".into(), json!(2));
+
+    if cfg.hide_track_details {
+        // Privacy mode: omit track title, artist, cover art, timestamps, and track link —
+        // Discord displays simply "Listening to SoundCloud" plus the GitHub button.
+        activity.insert(
+            "buttons".into(),
+            json!([
+                {
+                    "label": "GitHub",
+                    "url": GITHUB_REPO_URL,
+                }
+            ]),
+        );
+        return Some(Value::Object(activity));
+    }
+
     let details = clamp_rpc_text(&state.track.title, 128);
     let artist = state.track.artist_name().trim();
     let state_raw = if state.is_playing {
@@ -523,9 +545,6 @@ fn build_activity_at(
     };
     let state_line = clamp_rpc_text(&state_raw, 128);
 
-    let mut activity = serde_json::Map::new();
-    // Activity type 2 = Listening to
-    activity.insert("type".into(), json!(2));
     activity.insert("details".into(), json!(details));
     activity.insert("state".into(), json!(state_line));
 
@@ -555,19 +574,20 @@ fn build_activity_at(
         activity.insert("assets".into(), Value::Object(assets));
     }
 
+    let mut buttons = Vec::new();
     if let Some(ref url) = state.track.permalink_url {
         if is_valid_https_url(url, 512) {
-            activity.insert(
-                "buttons".into(),
-                json!([
-                    {
-                        "label": "Listen on SoundCloud",
-                        "url": url,
-                    }
-                ]),
-            );
+            buttons.push(json!({
+                "label": "Listen on SoundCloud",
+                "url": url,
+            }));
         }
     }
+    buttons.push(json!({
+        "label": "GitHub",
+        "url": GITHUB_REPO_URL,
+    }));
+    activity.insert("buttons".into(), Value::Array(buttons));
 
     Some(Value::Object(activity))
 }
@@ -694,8 +714,46 @@ mod tests {
             act["buttons"][0]["url"],
             json!("https://soundcloud.com/m83/midnight-city")
         );
+        assert_eq!(act["buttons"][1]["label"], json!("GitHub"));
+        assert_eq!(act["buttons"][1]["url"], json!(GITHUB_REPO_URL));
         // Must never set secrets alongside buttons
         assert!(act.get("secrets").is_none());
+    }
+
+    #[test]
+    fn hide_track_details_omits_track_info_and_keeps_github_button() {
+        let track = Track {
+            id: 77,
+            title: "Secret Track".into(),
+            artwork_url: Some("https://i1.sndcdn.com/artworks-xyz-large.jpg".into()),
+            permalink_url: Some("https://soundcloud.com/artist/secret".into()),
+            user: Some(User {
+                username: "Hidden Artist".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let state = LastTrackState {
+            track,
+            is_playing: true,
+            position_secs: 12.0,
+            duration_secs: 180.0,
+            recorded_at: std::time::Instant::now(),
+        };
+        let cfg = DiscordRpcConfig {
+            hide_track_details: true,
+            ..Default::default()
+        };
+        let act = build_activity_at(&state, &cfg, 1_735_000_000).unwrap();
+
+        assert_eq!(act["type"], json!(2));
+        assert!(act.get("details").is_none());
+        assert!(act.get("state").is_none());
+        assert!(act.get("timestamps").is_none());
+        assert!(act.get("assets").is_none());
+        assert_eq!(act["buttons"].as_array().unwrap().len(), 1);
+        assert_eq!(act["buttons"][0]["label"], json!("GitHub"));
+        assert_eq!(act["buttons"][0]["url"], json!(GITHUB_REPO_URL));
     }
 
     #[test]

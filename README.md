@@ -9,7 +9,7 @@
 [![Release](https://img.shields.io/github/v/release/ejesque/SoundCloudDesktop?color=FF5500&label=Download)](https://github.com/ejesque/SoundCloudDesktop/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-2024-black?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?logo=windows)](https://github.com/ejesque/SoundCloudDesktop/releases)
-[![Tests](https://img.shields.io/badge/Tests-60%20passing-22C55E)](#building-from-source)
+[![Tests](https://img.shields.io/badge/Tests-62%20passing-22C55E)](#building-from-source)
 
 [Installation](#installation) • [Features](#features) • [Screenshots](#screenshots) • [Security](#security-and-encryption) • [Architecture](#architecture) • [Building from source](#building-from-source) • [Shortcuts](#keyboard-shortcuts)
 
@@ -120,7 +120,7 @@ SoundCloudDesktop/
 ### Test and build the client
 
 ```powershell
-# Run the full test suite (60 tests) with warnings denied
+# Run the full test suite (62 tests) with warnings denied
 $env:RUSTFLAGS = "-D warnings"
 cargo test --workspace
 

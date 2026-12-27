@@ -1442,6 +1442,19 @@ pub fn show_settings_view(
             ui.enabled = config.discord_rpc.enabled;
             rpc_changed |= ui
                 .add(
+                    Toggle::new(&mut config.discord_rpc.hide_track_details)
+                        .label(i18n.t(
+                            "Скрыть трек (показывать только SoundCloud)",
+                            "Hide track (show only Listening to SoundCloud)",
+                        ))
+                        .tint(SC_ORANGE)
+                        .scale(0.84),
+                )
+                .changed;
+
+            ui.enabled = config.discord_rpc.enabled && !config.discord_rpc.hide_track_details;
+            rpc_changed |= ui
+                .add(
                     Toggle::new(&mut config.discord_rpc.show_timestamps)
                         .label(i18n.t("Показывать таймер прослушивания", "Show elapsed time"))
                         .tint(SC_ORANGE)
@@ -1456,6 +1469,7 @@ pub fn show_settings_view(
                         .scale(0.84),
                 )
                 .changed;
+            ui.enabled = config.discord_rpc.enabled;
             rpc_changed |= ui
                 .add(
                     Toggle::new(&mut config.discord_rpc.show_when_paused)

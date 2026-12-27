@@ -951,7 +951,10 @@ impl SoundCloudApp {
                     let existing: HashSet<u64> = self.queue.iter().map(|t| t.id).collect();
                     let new_tracks: Vec<Track> = tracks
                         .into_iter()
-                        .filter(|t| !existing.contains(&t.id))
+                        .filter(|t| {
+                            !existing.contains(&t.id)
+                                && !self.unavailable_tracks.contains_key(&t.id)
+                        })
                         .take(10)
                         .collect();
                     if !new_tracks.is_empty() {
@@ -1683,8 +1686,8 @@ impl SoundCloudApp {
                     self.in_app_auth_status = None;
                 }
                 AppAction::ShowTrackUnavailable { track, reason } => {
-                    self.unavailable_tracks.insert(track.id, reason.clone());
-                    self.unavailable_notice = Some((track, reason));
+                    // Silently mark unavailable without popping up an intrusive modal
+                    self.unavailable_tracks.insert(track.id, reason);
                 }
                 AppAction::SignOut => {
                     if let Some(session) = self.in_app_auth.take() {
@@ -2006,26 +2009,40 @@ impl SoundCloudApp {
         }
         let cur = self.queue_index.unwrap_or(0);
 
-        if !manual_skip && self.repeat == RepeatMode::One {
+        if !manual_skip
+            && self.repeat == RepeatMode::One
+            && self
+                .queue
+                .get(cur)
+                .map(|t| !self.unavailable_tracks.contains_key(&t.id))
+                .unwrap_or(false)
+        {
             self.play_queue_index(cur);
             return;
         }
 
         if self.shuffle && self.queue.len() > 1 {
-            let mut rng = rand::rng();
-            let mut next = rng.random_range(0..self.queue.len());
-            if next == cur {
-                next = (next + 1) % self.queue.len();
+            let candidates: Vec<usize> = (0..self.queue.len())
+                .filter(|&i| i != cur && !self.unavailable_tracks.contains_key(&self.queue[i].id))
+                .collect();
+            if !candidates.is_empty() {
+                let pick = candidates[rand::rng().random_range(0..candidates.len())];
+                self.play_queue_index(pick);
+                return;
             }
-            self.play_queue_index(next);
+        }
+
+        if let Some(next_idx) = find_next_playable_index(
+            &self.queue,
+            cur,
+            self.repeat == RepeatMode::All,
+            &self.unavailable_tracks,
+        ) {
+            self.play_queue_index(next_idx);
             return;
         }
 
-        if cur + 1 < self.queue.len() {
-            self.play_queue_index(cur + 1);
-        } else if self.repeat == RepeatMode::All {
-            self.play_queue_index(0);
-        } else if self.config.autoplay_related {
+        if self.config.autoplay_related {
             if let Some(last_track) = self.queue.get(cur) {
                 let tid = last_track.id;
                 let client = self.client.clone();
@@ -2037,8 +2054,12 @@ impl SoundCloudApp {
                         Self::wake(&waker);
                     }
                 });
+                return;
             }
         }
+
+        // Every remaining track in the queue is unavailable and autoplay is off — stop cleanly.
+        self.audio.stop();
     }
 
     fn sync_discord_rpc(&mut self, is_playing: bool, pos_secs: f64, dur_secs: f64) {
@@ -2537,6 +2558,30 @@ impl Drop for SoundCloudApp {
     }
 }
 
+fn find_next_playable_index(
+    queue: &[Track],
+    current: usize,
+    wrap_all: bool,
+    unavailable: &HashMap<u64, String>,
+) -> Option<usize> {
+    if queue.is_empty() {
+        return None;
+    }
+    for idx in (current + 1)..queue.len() {
+        if !unavailable.contains_key(&queue[idx].id) {
+            return Some(idx);
+        }
+    }
+    if wrap_all {
+        for idx in 0..current.min(queue.len()) {
+            if !unavailable.contains_key(&queue[idx].id) {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
 fn is_subtab_switch(from: &Route, to: &Route) -> bool {
     match (from, to) {
         (Route::Profile(u1, _), Route::Profile(u2, _)) => u1 == u2,
@@ -2606,7 +2651,8 @@ impl rust_glass::App for SoundCloudApp {
             }
         }
 
-        // Handle DRM-protected / unavailable streams AND transient playback errors cleanly
+        // Handle DRM-protected / unavailable streams silently (no popup) by auto-skipping to next track,
+        // and surface only real transient playback errors cleanly.
         match snap.status {
             PlaybackStatus::Unavailable {
                 ref reason,
@@ -2617,7 +2663,12 @@ impl rust_glass::App for SoundCloudApp {
                     let key = format!("unav:{}:{}", track.id, reason);
                     if self.last_playback_error.as_deref() != Some(key.as_str()) {
                         self.last_playback_error = Some(key);
-                        self.unavailable_notice = Some((track, reason.clone()));
+                        tracing::info!(
+                            "Auto-skipping DRM/unavailable track {} ({})",
+                            track.id,
+                            track.title
+                        );
+                        self.advance_track(true);
                     }
                 }
             }
@@ -3390,8 +3441,30 @@ impl rust_glass::App for SoundCloudApp {
 
 #[cfg(test)]
 mod tests {
-    use super::is_subtab_switch;
+    use super::{find_next_playable_index, is_subtab_switch};
+    use crate::models::Track;
     use crate::ui::actions::{LibraryTab, ProfileTab, Route};
+    use std::collections::HashMap;
+
+    #[test]
+    fn find_next_playable_index_skips_drm_unavailable_tracks_without_looping() {
+        let q = vec![
+            Track { id: 1, ..Default::default() },
+            Track { id: 2, ..Default::default() },
+            Track { id: 3, ..Default::default() },
+        ];
+        let mut unav = HashMap::new();
+        unav.insert(2, "DRM".to_string());
+
+        assert_eq!(find_next_playable_index(&q, 0, false, &unav), Some(2));
+
+        unav.insert(3, "DRM".to_string());
+        assert_eq!(find_next_playable_index(&q, 0, false, &unav), None);
+        assert_eq!(find_next_playable_index(&q, 1, true, &unav), Some(0));
+
+        unav.insert(1, "DRM".to_string());
+        assert_eq!(find_next_playable_index(&q, 0, true, &unav), None);
+    }
 
     #[test]
     fn subtab_switch_matches_same_profile_or_library_tabs_only() {

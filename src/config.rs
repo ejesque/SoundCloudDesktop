@@ -38,6 +38,7 @@ pub enum WaveformStyle {
 #[serde(default)]
 pub struct DiscordRpcConfig {
     pub enabled: bool,
+    pub hide_track_details: bool,
     pub show_timestamps: bool,
     pub show_artwork: bool,
     pub show_when_paused: bool,
@@ -48,6 +49,7 @@ impl Default for DiscordRpcConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            hide_track_details: false,
             show_timestamps: true,
             show_artwork: true,
             show_when_paused: true,
