@@ -3430,14 +3430,36 @@ impl rust_glass::App for SoundCloudApp {
             self.handle_actions(ctx, actions);
         }
 
-        // 14. Smooth 60fps animation cadence ONLY while playing/loading (for pixel-by-pixel
-        //     waveform fill and beat-reactive glow) or browser-auth waiting; 0% CPU when idle!
-        if is_playing
-            || snap.status == PlaybackStatus::Loading
+        // 14. Smart adaptive repaint cadence:
+        //     - Occluded/minimized: 0% GPU (handled by rust-glass host)
+        //     - Playing in background (unfocused): 2 Hz (500ms) for track-end & Discord RPC (~0% GPU)
+        //     - Focused with active loading spinner: 40 FPS (25ms)
+        //     - Focused playing with visible waveform: 40 FPS (25ms)
+        //     - Focused playing with ambient backdrop on: 30 FPS (33ms)
+        //     - Focused playing on static pages (ambient off): 4 Hz (250ms) for 1s timer & quantized scrub
+        //     - Idle / paused: 0 Hz (0% CPU, 0% GPU)
+        let focused = ctx.is_window_focused();
+        let needs_spinner = snap.status == PlaybackStatus::Loading
             || self.loading_playlist_key.is_some()
-            || matches!(self.update_state, UpdateState::Downloading { .. })
-        {
-            ctx.request_repaint_after(Duration::from_millis(16));
+            || matches!(self.update_state, UpdateState::Downloading { .. });
+        let has_live_waveform = matches!(
+            self.route,
+            Route::Feed | Route::Search | Route::TrackDetail(_)
+        );
+
+        if needs_spinner && focused {
+            ctx.request_repaint_after(Duration::from_millis(25));
+        } else if is_playing {
+            let delay_ms = if !focused {
+                500
+            } else if has_live_waveform {
+                25
+            } else if self.config.reactive_background {
+                33
+            } else {
+                250
+            };
+            ctx.request_repaint_after(Duration::from_millis(delay_ms));
         } else if self.in_app_auth.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }

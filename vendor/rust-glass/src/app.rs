@@ -304,6 +304,10 @@ struct Host<A: App> {
     /// Latest modifier key state observed from the event loop, used
     /// immediately by keyboard shortcuts arriving before the next frame.
     modifiers: Modifiers,
+    /// Whether the window currently has OS focus.
+    focused: bool,
+    /// Whether the window is completely occluded behind other windows.
+    occluded: bool,
 }
 
 /// Opens a window and runs `app` until the window closes.
@@ -334,6 +338,8 @@ pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
         window_dark: None,
         min_applied: None,
         modifiers: Modifiers::default(),
+        focused: true,
+        occluded: false,
     };
     el.run_app(&mut host).map_err(|e| e.to_string())?;
     match host.error {
@@ -454,7 +460,23 @@ impl<A: App> Host<A> {
         let events = std::mem::take(&mut self.events);
         let time = (now - self.start).as_secs_f64();
         self.ctx.set_window_maximized_state(live.window.is_maximized());
+        self.ctx.set_window_visibility_state(self.focused, self.occluded);
         run_ui(&mut self.ctx, &mut self.app, &self.info, size, ppp, time, &events);
+        if self.occluded {
+            // Skip GPU work completely while fully covered behind another window; keep only
+            // low-rate timer wakes so playback queue advancement & RPC stay alive at 0% GPU.
+            self.was_animating = false;
+            self.wake_at = self
+                .ctx
+                .repaint_deadline()
+                .map(|at| self.start + Duration::from_secs_f64(at.max(0.0)))
+                .or_else(|| {
+                    self.ctx
+                        .wants_repaint()
+                        .then(|| now + Duration::from_millis(500))
+                });
+            return;
+        }
         if self.options.min_size.is_none()
             && let Some(min) = self.ctx.min_window_size()
             && self.min_applied.is_none_or(|old| (old - min).length() > 0.5)
@@ -919,6 +941,7 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             WindowEvent::Ime(Ime::Preedit(t, c)) => self.events.push(Event::Preedit(t, c)),
             WindowEvent::Ime(Ime::Disabled) => self.events.push(Event::Preedit(String::new(), None)),
             WindowEvent::Focused(f) => {
+                self.focused = f;
                 if !f {
                     self.modifiers = Modifiers::default();
                 }
@@ -926,7 +949,13 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             }
             WindowEvent::DroppedFile(p) => self.app.file_dropped(&mut self.ctx, &p),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {}
-            WindowEvent::Occluded(false) | WindowEvent::ThemeChanged(_) => {}
+            WindowEvent::Occluded(occ) => {
+                self.occluded = occ;
+                if occ {
+                    dirty = false;
+                }
+            }
+            WindowEvent::ThemeChanged(_) => {}
             _ => dirty = false,
         }
         self.redraw |= dirty;

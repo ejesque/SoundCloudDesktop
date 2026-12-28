@@ -11,7 +11,7 @@ use crate::updater::UpdateState;
 use crate::ui::theme::{
     BAR_SIDE_MARGIN, NAVBAR_HEIGHT, NAVBAR_TOP_MARGIN, SC_DANGER, SC_ORANGE, SC_ORANGE_HOVER,
     SoundCloudPalette, floating_bar_material, rgba8, style_body, style_body_bold,
-    style_small_bold, window_pill_material,
+    style_small_bold,
 };
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
@@ -445,20 +445,27 @@ fn paint_window_controls_pill(
     pill_rect: Rect,
     pal: &SoundCloudPalette,
 ) {
-    let pill_id = ui.make_id("window_controls_pill");
-    let mut g = Glass::new(pill_rect, Corner::Capsule, window_pill_material(pal.is_dark));
-    ui.ctx.prepare_glass(pill_id, &mut g, false);
+    // Translucent smoked capsule riding directly on top of the Liquid Glass navbar
+    // (avoids spawning an expensive 2nd nested 6-mip GPU blur pass inside the navbar!).
     {
         let mut p = ui.painter();
-        p.glass(&g);
+        p.fill(
+            pill_rect,
+            Corner::Capsule,
+            if pal.is_dark {
+                rgba8(8, 8, 12, 138)
+            } else {
+                rgba8(245, 245, 248, 125)
+            },
+        );
         p.stroke(
             pill_rect,
             Corner::Capsule,
             1.0,
             if pal.is_dark {
-                rgba8(255, 255, 255, 16)
+                rgba8(255, 255, 255, 20)
             } else {
-                rgba8(0, 0, 0, 20)
+                rgba8(0, 0, 0, 22)
             },
         );
     }

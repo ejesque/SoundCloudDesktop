@@ -377,8 +377,10 @@ pub fn show_player_bar(
                 }
             });
 
-            // 3. Center zone: Smoked Darkened Liquid Glass Capsule + Native Liquid Glass Slider
-            // Centered symmetrically between the Left transport cluster and Right track/volume cluster!
+            // 3. Center zone: Translucent Smoked Glass Capsule + Native Liquid Glass Slider
+            // Sits directly over the already-blurred Liquid Glass bottom bar (eliminating a
+            // redundant 2nd nested 6-mip GPU blur pass while keeping true translucent glass look
+            // and crisp orange contrast over bright artwork!).
             let center_min_x = left_max_x + 16.0;
             let center_max_x = (right_min_x - 16.0).max(center_min_x + 160.0);
             let avail_center_w = (center_max_x - center_min_x).max(160.0);
@@ -393,62 +395,52 @@ pub fn show_player_bar(
                 vec2(trough_w, trough_h),
             );
 
-            let trough_glass_mat = Material {
-                refraction: 12.0,
-                depth: 10.0,
-                blur: 14.0,
-                rim: if pal.is_dark { 0.16 } else { 0.24 },
-                rim_base: if pal.is_dark { 0.06 } else { 0.10 },
-                rim_width: 0.72,
-                inner_glow: 0.04,
-                dark_range: (0.01, 0.14),
-                tint: Some(if pal.is_dark {
-                    Color::rgba(0.012, 0.012, 0.018, 0.62)
-                } else {
-                    Color::rgba(0.04, 0.04, 0.06, 0.48)
-                }),
-                tint_follow: 0.18,
-                ..Material::REGULAR
+            let trough_tint = if pal.is_dark {
+                rgba8(5, 5, 9, 148)
+            } else {
+                rgba8(16, 16, 22, 118)
             };
             let trough_border = if pal.is_dark {
-                rgba8(255, 255, 255, 16)
+                rgba8(255, 255, 255, 22)
             } else {
-                rgba8(0, 0, 0, 22)
+                rgba8(0, 0, 0, 26)
             };
 
             let has_dur = audio.duration_secs > 0.1;
-            let live_frac = if has_dur {
+            let raw_frac = if has_dur {
                 (audio.position_secs / audio.duration_secs).clamp(0.0, 1.0) as f32
             } else {
                 0.0
             };
 
             let drag_state_id = Id::new("sc_player_scrub_drag");
-            let mut scrub_frac = live_frac;
+            let time_pad = 12.0;
+            let pos_str_tmp = format_duration_secs(audio.position_secs);
+            let dur_str = format_duration_secs(audio.duration_secs);
+            let dur_layout = ui.layout_text(&dur_str, &style_small());
+            let approx_slider_w = (trough_w - time_pad * 2.0 - 88.0).max(80.0);
+            // Quantize idle playback progress to 0.5px steps so Damage::find skips redrawing
+            // the player bar on frames where the thumb hasn't visually moved.
+            let quant_steps = (approx_slider_w * 2.0).max(1.0);
+            let mut scrub_frac = (raw_frac * quant_steps).round() / quant_steps;
+            let mut pos_str = pos_str_tmp;
             if let Some(dragged) = ui.ctx.try_get::<Option<f32>>(drag_state_id).flatten() {
                 scrub_frac = dragged;
+                let disp = if has_dur {
+                    scrub_frac as f64 * audio.duration_secs
+                } else {
+                    audio.position_secs
+                };
+                pos_str = format_duration_secs(disp);
             }
-
-            let pos_secs_display = if has_dur {
-                scrub_frac as f64 * audio.duration_secs
-            } else {
-                audio.position_secs
-            };
-            let pos_str = format_duration_secs(pos_secs_display);
-            let dur_str = format_duration_secs(audio.duration_secs);
             let pos_layout = ui.layout_text(&pos_str, &style_small_bold());
-            let dur_layout = ui.layout_text(&dur_str, &style_small());
 
-            let trough_glass_id = ui.make_id("sc_player_progress_glass");
-            let mut trough_glass = Glass::new(trough_rect, Corner::Capsule, trough_glass_mat);
-            ui.ctx.prepare_glass(trough_glass_id, &mut trough_glass, false);
             {
                 let mut p = ui.painter();
-                p.glass(&trough_glass);
+                p.fill(trough_rect, Corner::Capsule, trough_tint);
                 p.stroke(trough_rect, Corner::Capsule, 1.0, trough_border);
             }
 
-            let time_pad = 12.0;
             let left_time_w = pos_layout.size.x.max(34.0);
             let right_time_w = dur_layout.size.x.max(34.0);
             let slider_x0 = trough_rect.min.x + time_pad + left_time_w + 8.0;

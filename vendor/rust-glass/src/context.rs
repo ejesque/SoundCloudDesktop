@@ -404,6 +404,10 @@ pub struct Context {
     taken: Vec<(Id, u64)>,
     /// Whether the host window is currently maximized.
     window_maximized: bool,
+    /// Whether the host window currently has keyboard/OS focus.
+    window_focused: bool,
+    /// Whether the host window is completely occluded by other windows.
+    window_occluded: bool,
 }
 
 /// A widget's state, with the frame and time it was last used.
@@ -505,6 +509,8 @@ impl Context {
             min_window: None,
             taken: Vec::new(),
             window_maximized: false,
+            window_focused: true,
+            window_occluded: false,
         }
     }
 
@@ -1932,6 +1938,19 @@ impl Context {
     /// Updates the cached maximized state from the host window.
     pub(crate) fn set_window_maximized_state(&mut self, maximized: bool) {
         self.window_maximized = maximized;
+    }
+    /// Returns `true` when the host window currently has OS focus.
+    pub fn is_window_focused(&self) -> bool {
+        self.window_focused
+    }
+    /// Returns `true` when the host window is completely occluded by other windows.
+    pub fn is_window_occluded(&self) -> bool {
+        self.window_occluded
+    }
+    /// Updates cached window focus and occlusion flags from the host event loop.
+    pub(crate) fn set_window_visibility_state(&mut self, focused: bool, occluded: bool) {
+        self.window_focused = focused;
+        self.window_occluded = occluded;
     }
     /// Starts dragging the window with the pointer (for frameless custom
     /// titlebars). Call when a press starts on the drag region.

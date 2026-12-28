@@ -154,12 +154,12 @@ pub fn smoked_regular_material() -> Material {
 /// Deep dark smoked obsidian Liquid Glass preset for floating panels, modals, popups & dropdowns.
 pub fn smoked_thick_material() -> Material {
     Material {
-        refraction: 24.0,
-        depth: 18.0,
-        outer_refraction: 3.0,
-        outer_depth: 4.5,
-        dispersion: 0.06,
-        blur: 14.0,
+        refraction: 20.0,
+        depth: 16.0,
+        outer_refraction: 2.5,
+        outer_depth: 4.0,
+        dispersion: 0.0,
+        blur: 12.0,
         dark_range: (0.014, 0.16),
         range_slope: (0.34, 0.34),
         saturation: 1.12,
@@ -169,10 +169,10 @@ pub fn smoked_thick_material() -> Material {
         dark_edge: 0.88,
         inner_glow: 0.05,
         inner_shadow: 0.05,
-        shadow: 0.38,
-        shadow_radius: 26.0,
-        shadow_y: 8.0,
-        shadow_tint: 0.18,
+        shadow: 0.36,
+        shadow_radius: 22.0,
+        shadow_y: 7.0,
+        shadow_tint: 0.0,
         tint: Some(rgba8(5, 5, 8, 184)),
         tint_follow: 0.18,
         ..Material::THICK
@@ -222,12 +222,12 @@ pub fn apply_glass_theme(ctx: &mut Context, mode: ThemeMode, smooth_animations: 
 pub fn floating_bar_material(dark: bool) -> Material {
     if dark {
         Material {
-            refraction: 20.0,
-            depth: 15.0,
-            outer_refraction: 3.0,
-            outer_depth: 4.0,
-            blur: 14.0,
-            dispersion: 0.06,
+            refraction: 18.0,
+            depth: 14.0,
+            outer_refraction: 2.5,
+            outer_depth: 3.5,
+            blur: 12.0,
+            dispersion: 0.0,
             dark_range: (0.012, 0.15),
             range_slope: (0.34, 0.32),
             saturation: 1.10,
@@ -237,67 +237,25 @@ pub fn floating_bar_material(dark: bool) -> Material {
             dark_edge: 0.88,
             inner_glow: 0.05,
             inner_shadow: 0.04,
-            shadow: 0.38,
-            shadow_radius: 22.0,
-            shadow_y: 7.0,
+            shadow: 0.34,
+            shadow_radius: 18.0,
+            shadow_y: 6.0,
             tint: Some(rgba8(5, 5, 8, 188)),
             tint_follow: 0.16,
             ..Material::REGULAR
         }
     } else {
         Material {
-            refraction: 20.0,
+            refraction: 18.0,
             depth: 14.0,
             blur: 11.0,
-            dispersion: 0.08,
+            dispersion: 0.0,
             rim: 0.38,
             rim_base: 0.18,
             dark_edge: 0.54,
             shadow: 0.14,
-            shadow_radius: 18.0,
-            shadow_y: 6.0,
-            ..Material::REGULAR
-        }
-    }
-}
-
-/// Sleek frosted obsidian glass pill capsule for the top-right window controls (`— □ ×`).
-pub fn window_pill_material(dark: bool) -> Material {
-    if dark {
-        Material {
-            refraction: 14.0,
-            depth: 10.0,
-            blur: 9.0,
-            dispersion: 0.04,
-            dark_range: (0.010, 0.14),
-            rim: 0.20,
-            rim_width: 0.70,
-            rim_base: 0.09,
-            dark_edge: 0.85,
-            inner_glow: 0.04,
-            shadow: 0.14,
-            shadow_radius: 8.0,
-            shadow_y: 2.0,
-            tint: Some(rgba8(8, 8, 12, 174)),
-            tint_follow: 0.22,
-            ..Material::REGULAR
-        }
-    } else {
-        Material {
-            refraction: 14.0,
-            depth: 10.0,
-            blur: 8.0,
-            dispersion: 0.05,
-            light_range: (0.72, 0.98),
-            rim: 0.36,
-            rim_width: 0.75,
-            rim_base: 0.20,
-            dark_edge: 0.45,
-            shadow: 0.08,
-            shadow_radius: 8.0,
-            shadow_y: 2.0,
-            tint: Some(rgba8(245, 245, 248, 130)),
-            tint_follow: 0.4,
+            shadow_radius: 16.0,
+            shadow_y: 5.0,
             ..Material::REGULAR
         }
     }
@@ -310,7 +268,7 @@ pub fn glass_card_material(dark: bool) -> Material {
             refraction: 14.0,
             depth: 12.0,
             blur: 10.0,
-            dispersion: 0.04,
+            dispersion: 0.0,
             dark_range: (0.018, 0.16),
             range_slope: (0.34, 0.34),
             rim: 0.16,
@@ -318,9 +276,9 @@ pub fn glass_card_material(dark: bool) -> Material {
             rim_base: 0.06,
             dark_edge: 0.85,
             inner_glow: 0.04,
-            shadow: 0.22,
-            shadow_radius: 14.0,
-            shadow_y: 5.0,
+            shadow: 0.18,
+            shadow_radius: 12.0,
+            shadow_y: 4.0,
             tint: Some(rgba8(8, 8, 13, 172)),
             tint_follow: 0.20,
             ..Material::REGULAR
@@ -330,12 +288,12 @@ pub fn glass_card_material(dark: bool) -> Material {
             refraction: 14.0,
             depth: 12.0,
             blur: 9.0,
-            dispersion: 0.04,
+            dispersion: 0.0,
             rim: 0.30,
             rim_base: 0.14,
             shadow: 0.06,
-            shadow_radius: 12.0,
-            shadow_y: 4.0,
+            shadow_radius: 10.0,
+            shadow_y: 3.0,
             ..Material::REGULAR
         }
     }
@@ -359,56 +317,65 @@ pub fn paint_ambient_backdrop(
     beat_pulse: f32,
 ) {
     let active = reactive_enabled && is_playing;
-    let intensity = ctx
-        .animate_bool(
-            Id::new("sc_reactive_intensity"),
-            active,
-            Tuning::new(0.72, 1.0),
-        )
-        .clamp(0.0, 1.0);
+    let dt = ctx.dt.clamp(0.0, 0.1);
+    let smooth_step = |ctx: &mut Context, id: Id, target: f32, tau: f32, init_on_first: bool| -> f32 {
+        let cur = if init_on_first {
+            ctx.try_get::<f32>(id).unwrap_or(target)
+        } else {
+            ctx.get::<f32>(id)
+        };
+        let alpha = 1.0 - (-dt / tau.max(0.01)).exp();
+        let next = if (target - cur).abs() < 0.002 {
+            target
+        } else {
+            cur + (target - cur) * alpha
+        };
+        ctx.set(id, next);
+        next
+    };
+
+    // Use manual exponential smoothing instead of `ctx.animate(...)` so continuous audio signals
+    // do NOT secretly trigger uncapped 144/240Hz VSync repaints; frame rate is paced explicitly in mod.rs!
+    let intensity = smooth_step(
+        ctx,
+        Id::new("sc_reactive_intensity"),
+        if active { 1.0 } else { 0.0 },
+        0.35,
+        false,
+    )
+    .clamp(0.0, 1.0);
+    if (intensity - if active { 1.0 } else { 0.0 }).abs() > 0.004 && ctx.is_window_focused() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
 
     let targets = palette.unwrap_or([SC_ORANGE, rgb8(185, 62, 18), rgb8(95, 38, 128)]);
-    let color_smooth = Tuning::new(0.85, 1.0);
     let mut colors = [SC_ORANGE; 3];
     for (i, target) in targets.iter().enumerate() {
-        let r = ctx
-            .animate(Id::new(("sc_amb_c", i, 0u8)), target.r, color_smooth)
-            .clamp(0.0, 1.0);
-        let g = ctx
-            .animate(Id::new(("sc_amb_c", i, 1u8)), target.g, color_smooth)
-            .clamp(0.0, 1.0);
-        let b = ctx
-            .animate(Id::new(("sc_amb_c", i, 2u8)), target.b, color_smooth)
-            .clamp(0.0, 1.0);
+        let r = smooth_step(ctx, Id::new(("sc_amb_c", i, 0u8)), target.r, 0.45, true).clamp(0.0, 1.0);
+        let g = smooth_step(ctx, Id::new(("sc_amb_c", i, 1u8)), target.g, 0.45, true).clamp(0.0, 1.0);
+        let b = smooth_step(ctx, Id::new(("sc_amb_c", i, 2u8)), target.b, 0.45, true).clamp(0.0, 1.0);
         colors[i] = Color::rgb(r, g, b);
     }
 
-    let bass_target = if active {
+    let focused = ctx.is_window_focused();
+    let bass_target = if active && focused {
         bass_level.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let pulse_target = if active {
+    let pulse_target = if active && focused {
         beat_pulse.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let smooth_bass = ctx
-        .animate(Id::new("sc_amb_bass"), bass_target, Tuning::new(0.18, 0.92))
-        .clamp(0.0, 1.0);
-    let smooth_pulse = ctx
-        .animate(
-            Id::new("sc_amb_pulse"),
-            pulse_target,
-            Tuning::new(0.14, 0.86),
-        )
-        .clamp(0.0, 1.0);
+    let smooth_bass = smooth_step(ctx, Id::new("sc_amb_bass"), bass_target, 0.12, false).clamp(0.0, 1.0);
+    let smooth_pulse = smooth_step(ctx, Id::new("sc_amb_pulse"), pulse_target, 0.10, false).clamp(0.0, 1.0);
 
-    // Gentle continuous non-repeating Lissajous orbital drift across the full OLED canvas
+    // Gentle continuous non-repeating Lissajous orbital drift across the OLED canvas (paused when unfocused!)
     let phase_id = Id::new("sc_amb_phase");
     let mut phase: f32 = ctx.get(phase_id);
-    if intensity > 0.01 {
-        phase += ctx.dt * (0.34 + smooth_bass * 0.42);
+    if intensity > 0.01 && focused {
+        phase += dt * (0.34 + smooth_bass * 0.42);
         if phase > 10_000.0 {
             phase -= 10_000.0;
         }
