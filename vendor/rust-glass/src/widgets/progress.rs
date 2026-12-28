@@ -201,7 +201,7 @@ impl Widget for Spinner {
         let r = ui.allocate_response_min(Vec2::splat(self.size), Vec2::splat(self.size), Sense::Hover);
         let t = ui.ctx.time;
         petals(ui, r.rect.center(), self.size, 0.0, |i| turning(t, i));
-        ui.ctx.request_repaint();
+        ui.ctx.request_repaint_after(std::time::Duration::from_millis(50));
         r
     }
 }

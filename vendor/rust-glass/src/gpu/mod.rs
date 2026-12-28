@@ -1831,18 +1831,25 @@ impl Renderer {
         self.readbacks.iter().any(|r| r.state.load(Ordering::Acquire) != 0)
     }
 
-    pub fn render(&mut self, data: &DrawData, target: &wgpu::TextureView, w: u32, h: u32) {
+    /// Renders only if the scene actually changed (or `force_present` is true), acquiring
+    /// the swapchain texture lazily so unchanged frames do zero GPU work and zero presents.
+    pub fn render_surface(
+        &mut self,
+        data: &DrawData,
+        w: u32,
+        h: u32,
+        force_present: bool,
+        acquire: impl FnOnce() -> Option<wgpu::SurfaceTexture>,
+    ) -> Option<wgpu::SurfaceTexture> {
         self.set_quality(data.quality);
         self.auto.frame(std::time::Instant::now());
         self.ensure_targets(w, h);
-        let (dev, q) = (self.device.clone(), self.queue.clone());
         let tex = self.targets.as_ref().unwrap().tex;
         let screen = Px { x0: 0.0, y0: 0.0, x1: tex.0 as f32, y1: tex.1 as f32 };
         let mut grid = std::mem::take(&mut self.grid);
         let mut plan = std::mem::take(&mut self.plan);
         Self::plan_into(data, screen, &mut grid, &mut plan);
         self.grid = grid;
-        // Backdrops for the passes with glass. A new one makes the frame full.
         for (pi, pass) in plan.passes.iter().enumerate() {
             if !pass.glass.is_empty() {
                 self.ensure_level(pi);
@@ -1853,6 +1860,59 @@ impl Renderer {
             self.damage.valid = false;
         }
         let areas = self.damage.find(data, &plan, screen);
+        if areas.is_empty() && !force_present {
+            self.plan = plan;
+            self.frame_stats = FrameStats {
+                quality: Quality::from_step(self.quality_step()),
+                ..Default::default()
+            };
+            return None;
+        }
+        let Some(frame) = acquire() else {
+            // Restore state & invalidate damage so the next frame retries cleanly.
+            self.plan = plan;
+            self.damage.valid = false;
+            return None;
+        };
+        let view = frame.texture.create_view(&Default::default());
+        self.render_planned(data, &view, w, h, screen, plan, areas);
+        Some(frame)
+    }
+
+    pub fn render(&mut self, data: &DrawData, target: &wgpu::TextureView, w: u32, h: u32) {
+        self.set_quality(data.quality);
+        self.auto.frame(std::time::Instant::now());
+        self.ensure_targets(w, h);
+        let tex = self.targets.as_ref().unwrap().tex;
+        let screen = Px { x0: 0.0, y0: 0.0, x1: tex.0 as f32, y1: tex.1 as f32 };
+        let mut grid = std::mem::take(&mut self.grid);
+        let mut plan = std::mem::take(&mut self.plan);
+        Self::plan_into(data, screen, &mut grid, &mut plan);
+        self.grid = grid;
+        for (pi, pass) in plan.passes.iter().enumerate() {
+            if !pass.glass.is_empty() {
+                self.ensure_level(pi);
+            }
+        }
+        self.free_levels(&plan);
+        if self.full_redraw {
+            self.damage.valid = false;
+        }
+        let areas = self.damage.find(data, &plan, screen);
+        self.render_planned(data, target, w, h, screen, plan, areas);
+    }
+
+    fn render_planned(
+        &mut self,
+        data: &DrawData,
+        target: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        screen: Px,
+        mut plan: Plan,
+        areas: Areas,
+    ) {
+        let (dev, q) = (self.device.clone(), self.queue.clone());
         // Around all areas. Everything drawn is cut to each area in turn.
         let area = areas.bounds();
         let dirty = std::mem::take(&mut self.damage.dirty);

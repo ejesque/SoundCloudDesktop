@@ -308,6 +308,8 @@ struct Host<A: App> {
     focused: bool,
     /// Whether the window is completely occluded behind other windows.
     occluded: bool,
+    /// Forces a swapchain present even when damage is empty (first frame / resize / unocclude).
+    force_present: bool,
 }
 
 /// Opens a window and runs `app` until the window closes.
@@ -340,6 +342,7 @@ pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
         modifiers: Modifiers::default(),
         focused: true,
         occluded: false,
+        force_present: true,
     };
     el.run_app(&mut host).map_err(|e| e.to_string())?;
     match host.error {
@@ -435,6 +438,7 @@ impl<A: App> Host<A> {
             g.config.width = width;
             g.config.height = height;
             g.surface.configure(&g.gpu.device, &g.config);
+            self.force_present = true;
         }
         let now = Instant::now();
         let mut interval = 0.0;
@@ -527,36 +531,52 @@ impl<A: App> Host<A> {
         g.renderer.upload_atlas(&mut self.ctx.text);
 
         use wgpu::CurrentSurfaceTexture as C;
-        let frame = match g.surface.get_current_texture() {
-            C::Success(t) => t,
-            C::Suboptimal(t) => {
-                // Use it now, reconfigure on the next frame.
-                g.config.width = 0;
-                t
-            }
-            lost @ (C::Outdated | C::Lost) => {
-                if matches!(lost, C::Lost) && !g.gpu.lost() {
-                    match g.gpu.instance.create_surface(live.window.clone()) {
-                        Ok(surface) => g.surface = surface,
-                        Err(e) => self.error = Some(e.to_string()),
-                    }
-                }
-                g.surface.configure(&g.gpu.device, &g.config);
-                self.redraw = true;
-                return;
-            }
-            // The window is covered, or the display takes no frames right
-            // now. Look again soon instead of spinning.
-            _ => {
-                self.wake_at = Some(now + Duration::from_millis(100));
-                return;
-            }
-        };
         let enc = Instant::now();
-        let view = frame.texture.create_view(&Default::default());
-        g.renderer.render(&self.ctx.paint.data, &view, width, height);
-        live.window.pre_present_notify();
-        g.gpu.queue.present(frame);
+        let mut surface_retry = false;
+        let mut surface_defer = false;
+        let mut surface_error: Option<String> = None;
+        let force = self.force_present;
+        let surface_frame = g.renderer.render_surface(&self.ctx.paint.data, width, height, force, || {
+            match g.surface.get_current_texture() {
+                C::Success(t) => Some(t),
+                C::Suboptimal(t) => {
+                    g.config.width = 0;
+                    Some(t)
+                }
+                lost @ (C::Outdated | C::Lost) => {
+                    if matches!(lost, C::Lost) && !g.gpu.lost() {
+                        match g.gpu.instance.create_surface(live.window.clone()) {
+                            Ok(surface) => g.surface = surface,
+                            Err(e) => surface_error = Some(e.to_string()),
+                        }
+                    }
+                    g.surface.configure(&g.gpu.device, &g.config);
+                    surface_retry = true;
+                    None
+                }
+                _ => {
+                    surface_defer = true;
+                    None
+                }
+            }
+        });
+        if let Some(err) = surface_error {
+            self.error = Some(err);
+        }
+        if surface_retry {
+            self.force_present = true;
+            self.redraw = true;
+            return;
+        }
+        if surface_defer {
+            self.wake_at = Some(now + Duration::from_millis(100));
+            return;
+        }
+        if let Some(frame) = surface_frame {
+            self.force_present = false;
+            live.window.pre_present_notify();
+            g.gpu.queue.present(frame);
+        }
         let encode_ms = enc.elapsed().as_secs_f32() * 1000.0;
         self.info.encode_ms = smooth(self.info.encode_ms, encode_ms);
         self.info.gpu = g.renderer.frame_stats;
@@ -596,10 +616,18 @@ impl<A: App> Host<A> {
                 Cursor::NotAllowed => CursorIcon::NotAllowed,
             });
         }
+        // Cap continuous animations to ~60 FPS (16ms) instead of hammering 164/240Hz VSync
+        // on high-refresh monitors, cutting Liquid Glass animation GPU usage by ~2.7x-4x.
         self.was_animating = self.ctx.wants_repaint();
-        self.redraw |= self.was_animating;
-        self.wake_at =
-            self.ctx.repaint_deadline().map(|at| self.start + Duration::from_secs_f64(at.max(0.0)));
+        let anim_due = self.was_animating.then(|| now + Duration::from_millis(16));
+        let explicit_due = self
+            .ctx
+            .repaint_deadline()
+            .map(|at| self.start + Duration::from_secs_f64(at.max(0.0)));
+        self.wake_at = match (anim_due, explicit_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         self.sync_window_theme();
     }
 
@@ -953,10 +981,22 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                 self.occluded = occ;
                 if occ {
                     dirty = false;
+                } else {
+                    self.force_present = true;
                 }
             }
             WindowEvent::ThemeChanged(_) => {}
             _ => dirty = false,
+        }
+        if dirty && label == "move" {
+            // Pace 1000 Hz mouse move streams to ~83 Hz (12ms) so sweeping the cursor over
+            // glass controls doesn't spin 164-240 FPS GPU frames unnecessarily.
+            let min_move_due = self.last + Duration::from_millis(12);
+            let now = Instant::now();
+            if now < min_move_due {
+                self.wake_at = Some(self.wake_at.map_or(min_move_due, |old| old.min(min_move_due)));
+                dirty = false;
+            }
         }
         self.redraw |= dirty;
         if dirty

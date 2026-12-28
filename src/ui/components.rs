@@ -599,7 +599,8 @@ pub fn paint_circle_spinner(ui: &mut Ui, center: Vec2, radius: f32, color: Color
         color.alpha(0.18),
         color,
     );
-    ui.ctx.request_repaint();
+    ui.ctx
+        .request_repaint_after(std::time::Duration::from_millis(25));
 }
 
 /// Paints a signature SoundCloud orange Play/Pause/Loading circle using crisp PNGs & GPU spinner.
