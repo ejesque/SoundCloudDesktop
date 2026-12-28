@@ -13,7 +13,7 @@ use crate::paint::Feather;
 use crate::text::{TextStyle, Weight};
 use crate::ui::{Ui, Widget};
 use crate::widgets::press::{PressEffect, rubber_band, shared_press};
-use crate::widgets::thumb::{TRAVEL, load_thumb, store_thumb, thumb_glass, thumb_rect};
+use crate::widgets::thumb::{TRAVEL, ThumbFrame, load_thumb, store_thumb, thumb_glass, thumb_rect};
 
 /// Slider with a droplet thumb. While held the thumb is a clear lens, so the
 /// end of the filled track stays visible under the finger.
@@ -161,14 +161,35 @@ impl Widget for Slider<'_> {
         }
 
         let target = to_x(*self.value) + over;
-        // Tight under the finger, loose while catching up after a press elsewhere.
-        let gap = (d.pos.value - target).abs() / lifted.x;
-        let follow = if r.held && step.is_none() {
-            Tuning::new(0.085 + 0.16 * smoothstep(0.4, 1.6, gap), 0.92)
+        // Programmatic tiny progress ticks (e.g. audio playback advancing 1px while not held
+        // and not lifted) snap directly instead of launching a 300ms spring that keeps the
+        // entire app spinning at monitor VSync (144-240Hz) for the whole track.
+        let tiny_programmatic_step = !r.held
+            && !r.changed
+            && d.lift.value < 0.01
+            && (d.pos.value - target).abs() <= (rest.x * 0.35).max(8.0);
+        let f = if tiny_programmatic_step {
+            d.pos.value = target;
+            d.pos.velocity = 0.0;
+            d.lift.value = 0.0;
+            d.lift.velocity = 0.0;
+            ThumbFrame {
+                size: rest,
+                base: rest,
+                lift: 0.0,
+                bend: 0.0,
+                at_rest: true,
+            }
         } else {
-            TRAVEL
+            // Tight under the finger, loose while catching up after a press elsewhere.
+            let gap = (d.pos.value - target).abs() / lifted.x;
+            let follow = if r.held && step.is_none() {
+                Tuning::new(0.085 + 0.16 * smoothstep(0.4, 1.6, gap), 0.92)
+            } else {
+                TRAVEL
+            };
+            d.step(ui.ctx, target, follow, r.held, rest, lifted)
         };
-        let f = d.step(ui.ctx, target, follow, r.held, rest, lifted);
         store_thumb(ui.ctx, r.id, d);
         let px = ox + d.pos.value;
 
@@ -178,7 +199,7 @@ impl Widget for Slider<'_> {
         let knob = self.knob.unwrap_or(ui.surface.thumb_color());
         let track = Rect::from_center_size(r.rect.center(), vec2(w - 2.0 * past, track_h));
         let thumb = thumb_rect(ui.ctx, vec2(px, cy), &f);
-        let glass = thumb_glass(ui.ctx, thumb, &f, knob, k);
+        let glass = (!f.at_rest || f.lift >= 0.01).then(|| thumb_glass(ui.ctx, thumb, &f, knob, k));
         let tick_c = Color::black(0.25).lerp(Color::WHITE.alpha(0.11), ui.surface.darkness());
         let mut p = ui.painter();
         p.fill(track, Corner::Circular(track_h), track_c);
@@ -209,7 +230,15 @@ impl Widget for Slider<'_> {
                 p.fill(dot, Corner::Circular(1.5 * k), tick_c);
             }
         }
-        p.glass(&glass);
+        if let Some(ref g) = glass {
+            p.glass(g);
+        } else {
+            // At rest the droplet is a solid opaque knob — drawing it as a plain capsule
+            // avoids spawning an entire nested GPU blur pass inside glass toolbars!
+            p.shadow(thumb.translate(vec2(0.0, 1.5 * k)), Corner::Capsule, 6.0 * k, Color::black(0.24));
+            p.fill(thumb, Corner::Capsule, knob);
+            p.stroke(thumb, Corner::Capsule, 0.8, Color::black(0.08));
+        }
         ui.focus_ring(r.id, thumb, Corner::Capsule);
         r
     }
