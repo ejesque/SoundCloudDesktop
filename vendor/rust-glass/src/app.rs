@@ -270,9 +270,26 @@ impl Graphics {
             .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
             .ok_or("the surface is not supported by the adapter")?;
         config.format = format;
-        config.present_mode =
-            if o.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
-        config.desired_maximum_frame_latency = 1;
+        // On Windows Vulkan (especially NVIDIA with high-refresh / VRR displays), PresentMode::Fifo
+        // with desired_maximum_frame_latency=1 stalls the WDDM 3D engine semaphore and causes huge
+        // 50-90% GPU spikes in Task Manager. Since our frame loop paces animations cleanly at <=60 FPS
+        // and Windows DWM composites windowed apps tear-free, prefer Mailbox/Immediate with latency=2!
+        config.present_mode = if cfg!(target_os = "windows")
+            && gpu.adapter.get_info().backend == wgpu::Backend::Vulkan
+        {
+            if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                wgpu::PresentMode::Mailbox
+            } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+                wgpu::PresentMode::Immediate
+            } else {
+                wgpu::PresentMode::AutoVsync
+            }
+        } else if o.vsync {
+            wgpu::PresentMode::AutoVsync
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        };
+        config.desired_maximum_frame_latency = 2;
         surface.configure(&gpu.device, &config);
         let renderer = Renderer::new(&gpu, format);
         log::info!("rendering on {}", gpu.describe());
@@ -429,7 +446,26 @@ impl<A: App> Host<A> {
     fn frame(&mut self) {
         let Some(live) = &self.live else { return };
         let PhysicalSize { width, height } = live.window.inner_size();
-        if width == 0 || height == 0 || !self.restore_graphics() {
+        let minimized = live.window.is_minimized().unwrap_or(false) || width == 0 || height == 0;
+        if minimized {
+            // Window is minimized: 0 GPU work! Keep a lightweight 1 Hz UI logic tick so
+            // music queue advancement & Discord RPC still work while minimized at 0% GPU.
+            let now = Instant::now();
+            self.last = now;
+            self.wake_at = None;
+            let events = std::mem::take(&mut self.events);
+            let time = (now - self.start).as_secs_f64();
+            self.ctx.set_window_maximized_state(false);
+            self.ctx.set_window_visibility_state(false, true);
+            run_ui(&mut self.ctx, &mut self.app, &self.info, vec2(1.0, 1.0), 1.0, time, &events);
+            self.was_animating = false;
+            self.force_present = true;
+            if self.ctx.wants_repaint() || self.ctx.repaint_deadline().is_some() {
+                self.wake_at = Some(now + Duration::from_secs(1));
+            }
+            return;
+        }
+        if !self.restore_graphics() {
             return;
         }
         let Some(live) = &mut self.live else { return };
@@ -468,17 +504,11 @@ impl<A: App> Host<A> {
         run_ui(&mut self.ctx, &mut self.app, &self.info, size, ppp, time, &events);
         if self.occluded {
             // Skip GPU work completely while fully covered behind another window; keep only
-            // low-rate timer wakes so playback queue advancement & RPC stay alive at 0% GPU.
+            // a 1 Hz logic tick so playback queue advancement & RPC stay alive at 0% GPU.
             self.was_animating = false;
-            self.wake_at = self
-                .ctx
-                .repaint_deadline()
-                .map(|at| self.start + Duration::from_secs_f64(at.max(0.0)))
-                .or_else(|| {
-                    self.ctx
-                        .wants_repaint()
-                        .then(|| now + Duration::from_millis(500))
-                });
+            if self.ctx.wants_repaint() || self.ctx.repaint_deadline().is_some() {
+                self.wake_at = Some(now + Duration::from_secs(1));
+            }
             return;
         }
         if self.options.min_size.is_none()
@@ -616,14 +646,23 @@ impl<A: App> Host<A> {
                 Cursor::NotAllowed => CursorIcon::NotAllowed,
             });
         }
-        // Cap continuous animations to ~60 FPS (16ms) instead of hammering 164/240Hz VSync
-        // on high-refresh monitors, cutting Liquid Glass animation GPU usage by ~2.7x-4x.
+        // Cap continuous animations to ~60 FPS (16ms) when focused, and STRICTLY <= 1 FPS
+        // (1000ms) whenever the window is unfocused / in the background!
         self.was_animating = self.ctx.wants_repaint();
-        let anim_due = self.was_animating.then(|| now + Duration::from_millis(16));
-        let explicit_due = self
-            .ctx
-            .repaint_deadline()
-            .map(|at| self.start + Duration::from_secs_f64(at.max(0.0)));
+        let min_step = if self.focused {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_secs(1)
+        };
+        let anim_due = self.was_animating.then(|| now + min_step);
+        let explicit_due = self.ctx.repaint_deadline().map(|at| {
+            let target = self.start + Duration::from_secs_f64(at.max(0.0));
+            if self.focused {
+                target
+            } else {
+                target.max(now + Duration::from_secs(1))
+            }
+        });
         self.wake_at = match (anim_due, explicit_due) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),

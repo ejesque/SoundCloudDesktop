@@ -3451,7 +3451,7 @@ impl rust_glass::App for SoundCloudApp {
             ctx.request_repaint_after(Duration::from_millis(25));
         } else if is_playing {
             let delay_ms = if !focused {
-                500
+                1000
             } else if has_live_waveform {
                 25
             } else if self.config.reactive_background {
