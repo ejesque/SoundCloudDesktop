@@ -3448,18 +3448,16 @@ impl rust_glass::App for SoundCloudApp {
         );
 
         if needs_spinner && focused {
-            ctx.request_repaint_after(Duration::from_millis(25));
+            ctx.request_repaint();
         } else if is_playing {
-            let delay_ms = if !focused {
-                1000
-            } else if has_live_waveform {
-                25
-            } else if self.config.reactive_background {
-                33
+            if !focused {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            } else if has_live_waveform || self.config.reactive_background {
+                // Full native monitor refresh rate while actively viewing/listening
+                ctx.request_repaint();
             } else {
-                250
-            };
-            ctx.request_repaint_after(Duration::from_millis(delay_ms));
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
         } else if self.in_app_auth.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }

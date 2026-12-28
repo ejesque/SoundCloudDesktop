@@ -646,11 +646,18 @@ impl<A: App> Host<A> {
                 Cursor::NotAllowed => CursorIcon::NotAllowed,
             });
         }
-        // Cap continuous animations to ~60 FPS (16ms) when focused, and STRICTLY <= 1 FPS
-        // (1000ms) whenever the window is unfocused / in the background!
+        // Pace focused animations to the monitor's full native refresh rate (e.g. 164 Hz / 240 Hz)
+        // so Liquid Glass stays buttery-smooth with Mailbox without spinning at 1000+ FPS,
+        // while keeping unfocused windows strictly <= 1 FPS (1000ms).
         self.was_animating = self.ctx.wants_repaint();
         let min_step = if self.focused {
-            Duration::from_millis(16)
+            let hz = live
+                .window
+                .current_monitor()
+                .and_then(|m| m.refresh_rate_millihertz())
+                .map(|mhz| (mhz as f64 / 1000.0).clamp(60.0, 360.0))
+                .unwrap_or(120.0);
+            Duration::from_secs_f64(1.0 / hz)
         } else {
             Duration::from_secs(1)
         };
@@ -1028,9 +1035,15 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             _ => dirty = false,
         }
         if dirty && label == "move" {
-            // Pace 1000 Hz mouse move streams to ~83 Hz (12ms) so sweeping the cursor over
-            // glass controls doesn't spin 164-240 FPS GPU frames unnecessarily.
-            let min_move_due = self.last + Duration::from_millis(12);
+            // Pace 1000 Hz mouse streams to native monitor refresh rate (never throttling below display Hz)
+            let min_move_due = self.last
+                + self
+                    .live
+                    .as_ref()
+                    .and_then(|l| l.window.current_monitor())
+                    .and_then(|m| m.refresh_rate_millihertz())
+                    .map(|mhz| Duration::from_secs_f64(1.0 / (mhz as f64 / 1000.0).clamp(60.0, 360.0)))
+                    .unwrap_or(Duration::from_millis(6));
             let now = Instant::now();
             if now < min_move_due {
                 self.wake_at = Some(self.wake_at.map_or(min_move_due, |old| old.min(min_move_due)));
