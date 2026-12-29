@@ -530,11 +530,7 @@ pub fn show_player_bar(
             let pos_str_tmp = format_duration_secs(audio.position_secs);
             let dur_str = format_duration_secs(audio.duration_secs);
             let dur_layout = ui.layout_text(&dur_str, &style_small());
-            let approx_slider_w = (trough_w - time_pad * 2.0 - 88.0).max(80.0);
-            // Quantize idle playback progress to 0.5px steps so Damage::find skips redrawing
-            // the player bar on frames where the thumb hasn't visually moved.
-            let quant_steps = (approx_slider_w * 2.0).max(1.0);
-            let mut scrub_frac = (raw_frac * quant_steps).round() / quant_steps;
+            let mut scrub_frac = raw_frac;
             let mut pos_str = pos_str_tmp;
             if let Some(dragged) = ui.ctx.try_get::<Option<f32>>(drag_state_id).flatten() {
                 scrub_frac = dragged;

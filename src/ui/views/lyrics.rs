@@ -845,12 +845,8 @@ fn paint_lyrics_panel(
     }
 }
 
-fn style_lyric_active(wide: bool) -> TextStyle {
-    TextStyle::new(if wide { 36.0 } else { 30.0 }).weight(Weight::Bold)
-}
-
-fn style_lyric_inactive(wide: bool) -> TextStyle {
-    TextStyle::new(if wide { 27.0 } else { 23.0 }).weight(Weight::Semibold)
+fn style_lyric_base(wide: bool) -> TextStyle {
+    TextStyle::new(if wide { 31.0 } else { 26.0 }).weight(Weight::Bold)
 }
 
 struct WrappedRow {
@@ -941,8 +937,8 @@ fn paint_synced_lyrics_stream(
         lyrics.playback_to_lyric_time(position_secs + 0.07, actual_duration_secs);
     let max_text_w = (bounds.width() - 48.0).max(220.0);
 
-    // Build flow entries including musical-note interlude markers for intro & mid-song pauses
-    let mut flow: Vec<LyricFlowItem> = Vec::with_capacity(lyrics.synced.len() + 8);
+    // Build flow entries including musical-note interlude markers for intro, mid-song breaks, AND outro
+    let mut flow: Vec<LyricFlowItem> = Vec::with_capacity(lyrics.synced.len() + 10);
     if let Some(first) = lyrics.synced.first() {
         if first.time_secs >= 2.2 {
             flow.push(LyricFlowItem::MusicPause {
@@ -962,8 +958,16 @@ fn paint_synced_lyrics_stream(
             }
         }
     }
+    // Always append trailing outro Music Notes after the last sung line so finished songs
+    // stay peacefully on the pulsing musical notes instead of jumping back to the top!
+    if let Some(last) = lyrics.synced.last() {
+        flow.push(LyricFlowItem::MusicPause {
+            start: last.end_secs,
+            end: f64::INFINITY,
+        });
+    }
 
-    // Determine which flow entry is currently active (a sung line OR an instrumental pause!)
+    // Determine which flow entry is currently active (a sung line OR an instrumental pause/outro)
     let mut active_flow_idx: Option<usize> = None;
     for (fi, item) in flow.iter().enumerate() {
         match *item {
@@ -979,9 +983,13 @@ fn paint_synced_lyrics_stream(
                     .synced
                     .get(li + 1)
                     .map(|n| n.time_secs)
-                    .unwrap_or(f64::INFINITY);
-                // Active while within this line's vocal span (or until next line if no pause inserted)
-                let has_pause_after = next_start - line.end_secs >= 3.4;
+                    .unwrap_or(line.end_secs);
+                // Active while within this line's vocal span (or until next line if no pause follows)
+                let has_pause_after = lyrics
+                    .synced
+                    .get(li + 1)
+                    .map(|n| n.time_secs - line.end_secs >= 3.4)
+                    .unwrap_or(true);
                 let line_window_end = if has_pause_after {
                     line.end_secs
                 } else {
@@ -995,12 +1003,21 @@ fn paint_synced_lyrics_stream(
             }
         }
     }
+    // Safety net: if playback is past the last sung line, lock onto the trailing outro music notes
+    if active_flow_idx.is_none() {
+        if let Some(last) = lyrics.synced.last() {
+            if aligned_lyric_pos >= last.end_secs && !flow.is_empty() {
+                active_flow_idx = Some(flow.len() - 1);
+            }
+        }
+    }
 
-    let active_style = style_lyric_active(wide);
-    let inactive_style = style_lyric_inactive(wide);
+    // Single consistent layout font size prevents abrupt vertical reflow snaps when active line changes!
+    // Active lines gently bloom upward in scale via smooth GPU `text_scaled` animation.
+    let base_style = style_lyric_base(wide);
     let pad_top = bounds.height() * 0.36;
-    let pad_bottom = bounds.height() * 0.48;
-    let line_gap = 28.0_f32;
+    let pad_bottom = bounds.height() * 0.50;
+    let line_gap = 32.0_f32;
 
     struct MeasuredFlow {
         y: f32,
@@ -1014,12 +1031,9 @@ fn paint_synced_lyrics_stream(
         let is_active = active_flow_idx == Some(fi);
         match *item {
             LyricFlowItem::Line(li) => {
-                let style = if is_active {
-                    &active_style
-                } else {
-                    &inactive_style
-                };
-                let (rows, h) = wrap_lyric_words(ui, &lyrics.synced[li].words, style, max_text_w);
+                // Reserve ~13% horizontal headroom so smooth active scaling never clips at right edge
+                let (rows, h) =
+                    wrap_lyric_words(ui, &lyrics.synced[li].words, &base_style, max_text_w * 0.88);
                 measured.push(MeasuredFlow {
                     y: cursor_y,
                     height: h,
@@ -1028,13 +1042,18 @@ fn paint_synced_lyrics_stream(
                 cursor_y += h + line_gap;
             }
             LyricFlowItem::MusicPause { .. } => {
-                let h = if is_active { 46.0 } else { 22.0 };
+                let pause_act = ui.ctx.animate_bool(
+                    Id::new(("lyric_pause_act", fi)),
+                    is_active,
+                    Tuning::new(0.48, 0.94),
+                );
+                let h = 24.0 + pause_act * 26.0;
                 measured.push(MeasuredFlow {
                     y: cursor_y,
                     height: h,
                     rows: Vec::new(),
                 });
-                cursor_y += h + if is_active { 24.0 } else { 14.0 };
+                cursor_y += h + 16.0 + pause_act * 10.0;
             }
         }
     }
@@ -1062,9 +1081,10 @@ fn paint_synced_lyrics_stream(
         } else {
             0.0
         };
+        // Silky, unhurried Apple-Music-style scroll glide so the next line smoothly pulls into focus
         if view_state.scroll_spring.step(
             target_scroll,
-            ui.ctx.tuning(Tuning::new(0.50, 0.92)),
+            ui.ctx.tuning(Tuning::new(0.68, 0.96)),
             ui.ctx.dt,
         ) {
             ui.ctx.request_repaint();
@@ -1072,15 +1092,22 @@ fn paint_synced_lyrics_stream(
         view_state.scroll_y = view_state.scroll_spring.value.clamp(0.0, max_scroll);
     }
 
-    let clip_rect = bounds;
-    let fade_h = 84.0_f32.min(bounds.height() * 0.24);
+    // Never clip horizontally at the lyrics column seam so active word glow & drifting letters
+    // glide freely without hitting an invisible vertical wall next to the cover artwork!
+    let clip_rect = Rect {
+        min: vec2(ui.ctx.screen.min.x, (bounds.min.y - 72.0).max(ui.ctx.screen.min.y)),
+        max: vec2(ui.ctx.screen.max.x, (bounds.max.y + 36.0).min(ui.ctx.screen.max.y)),
+    };
+    let hit_clip_rect = bounds;
+    let fade_h = 88.0_f32.min(bounds.height() * 0.24);
     let base_x = bounds.min.x + 20.0;
     let music_icon_id = assets.icon_id(ui.ctx, AppIcon::Music);
     let now_time = ui.ctx.time as f32;
 
     for (fi, (item, m)) in flow.iter().zip(measured.iter()).enumerate() {
         let screen_y = bounds.min.y + m.y - view_state.scroll_y;
-        if screen_y + m.height < bounds.min.y - 80.0 || screen_y > bounds.max.y + 60.0 {
+        // Generous top cull margin so slowly drifting scattered letters fade smoothly to 0 without clipping
+        if screen_y + m.height < bounds.min.y - 190.0 || screen_y > bounds.max.y + 70.0 {
             continue;
         }
 
@@ -1094,9 +1121,19 @@ fn paint_synced_lyrics_stream(
 
         match *item {
             LyricFlowItem::MusicPause { start, end } => {
-                if is_active {
-                    let span = (end - start).max(0.5);
-                    let prog = ((aligned_lyric_pos - start) / span).clamp(0.0, 1.0) as f32;
+                let pause_vis = ui.ctx.animate_bool(
+                    Id::new(("lyric_pause_vis", fi)),
+                    is_active,
+                    Tuning::new(0.45, 0.94),
+                );
+                if pause_vis > 0.02 {
+                    let prog = if end.is_finite() {
+                        let span = (end - start).max(0.5);
+                        ((aligned_lyric_pos - start) / span).clamp(0.0, 1.0) as f32
+                    } else {
+                        // Outro music notes pulse gently & continuously forever
+                        0.5 + 0.5 * (now_time * 0.7).sin()
+                    };
                     paint_music_pause_notes(
                         ui,
                         clip_rect,
@@ -1107,10 +1144,9 @@ fn paint_synced_lyrics_stream(
                         now_time,
                         lyric_accent,
                         lyric_aura,
-                        edge_fade * ui.opacity,
+                        pause_vis * edge_fade * ui.opacity,
                     );
-                } else if !is_past {
-                    // Subtle single small note preview for upcoming instrumental break
+                } else if !is_past && end.is_finite() {
                     let ir = Rect::from_center_size(
                         vec2(base_x + 12.0, line_center_y),
                         Vec2::splat(16.0),
@@ -1121,7 +1157,7 @@ fn paint_synced_lyrics_stream(
                         0.0,
                         music_icon_id,
                         FULL_UV,
-                        lyric_accent.alpha(0.22 * edge_fade * ui.opacity),
+                        lyric_accent.alpha(0.20 * edge_fade * ui.opacity),
                     );
                 }
             }
@@ -1134,7 +1170,7 @@ fn paint_synced_lyrics_stream(
                 let resp = ui.ctx.interact(
                     Id::new(("lyric_line_hit", li)),
                     line_rect,
-                    clip_rect,
+                    hit_clip_rect,
                     ui.layer,
                     Sense::Click,
                 );
@@ -1148,6 +1184,11 @@ fn paint_synced_lyrics_stream(
                     view_state.manual_scroll_until = 0.0;
                 }
 
+                let focus_t = ui.ctx.animate_bool(
+                    Id::new(("lyric_line_focus", li)),
+                    is_active,
+                    Tuning::new(0.46, 0.92),
+                );
                 let hov_t = ui
                     .ctx
                     .animate_bool(Id::new(("lyric_line_hov", li)), resp.hovered, Tuning::SNAP);
@@ -1169,30 +1210,33 @@ fn paint_synced_lyrics_stream(
                         &m.rows,
                         base_x,
                         screen_y,
-                        &active_style,
+                        &base_style,
                         aligned_lyric_pos,
+                        focus_t,
                         lyric_accent,
                         lyric_aura,
                         edge_fade * ui.opacity,
                     );
                 } else if is_past {
-                    // Finished lines scatter LETTER-BY-LETTER and dissolve smoothly all the way to 0.0!
+                    // Finished lines scatter LETTER-BY-LETTER slowly & far, fading smoothly all the way to 0.0!
                     let elapsed_done = (aligned_lyric_pos - line.end_secs).max(0.0) as f32;
-                    let raw_scatter = smoothstep01((elapsed_done + 0.06) / 1.45);
-                    let raw_vanish = smoothstep01((elapsed_done - 0.10) / 1.65);
+                    let flight_u = (elapsed_done / 4.2).clamp(0.0, 1.0);
+                    // Gentle silky ease-out so letters keep drifting slowly without slamming to a halt
+                    let raw_scatter = 1.0 - (1.0 - flight_u).powf(1.85);
+                    let raw_vanish = smoothstep01((elapsed_done - 0.20) / 3.85);
 
                     let scatter = if browsing_manually {
-                        raw_scatter * 0.12 * (1.0 - hov_t)
+                        raw_scatter * 0.08 * (1.0 - hov_t)
                     } else {
                         raw_scatter * (1.0 - hov_t * 0.96)
                     };
                     let visibility = if browsing_manually {
-                        (0.45 + hov_t * 0.48).min(0.95)
+                        (0.46 + hov_t * 0.48).min(0.95)
                     } else {
-                        ((1.0 - raw_vanish) * 0.72 + hov_t * 0.85).clamp(0.0, 0.95)
+                        ((1.0 - raw_vanish) * 0.78 + hov_t * 0.88).clamp(0.0, 0.95)
                     };
 
-                    if visibility > 0.008 {
+                    if visibility > 0.005 {
                         paint_letter_scattered_past_line(
                             ui,
                             clip_rect,
@@ -1201,7 +1245,7 @@ fn paint_synced_lyrics_stream(
                             &m.rows,
                             base_x,
                             screen_y,
-                            &inactive_style,
+                            &base_style,
                             lyric_accent,
                             scatter,
                             visibility * edge_fade * ui.opacity,
@@ -1213,16 +1257,24 @@ fn paint_synced_lyrics_stream(
                         None => fi + 1,
                     };
                     let base_alpha =
-                        (0.42 - (dist.saturating_sub(1) as f32) * 0.055).clamp(0.15, 0.42);
+                        (0.40 - (dist.saturating_sub(1) as f32) * 0.055).clamp(0.14, 0.40);
                     let col = Color::WHITE
-                        .alpha(((base_alpha + hov_t * 0.45).min(0.92)) * edge_fade * ui.opacity);
+                        .alpha(((base_alpha + hov_t * 0.46).min(0.92)) * edge_fade * ui.opacity);
+                    let line_scale = 0.90 + 0.22 * focus_t;
+                    let scale_origin = vec2(base_x, screen_y + m.height * 0.5);
                     let mut row_y = screen_y;
                     for row in &m.rows {
                         for &(w_idx, x_off, _) in &row.words {
                             let word = &line.words[w_idx];
-                            let layout = ui.ctx.text.layout(&word.text, &inactive_style);
+                            let layout = ui.ctx.text.layout(&word.text, &base_style);
                             let mut p = ui.ctx.painter(ui.layer, clip_rect);
-                            p.text(vec2(base_x + x_off, row_y), &layout, col);
+                            p.text_scaled(
+                                vec2(base_x + x_off, row_y),
+                                &layout,
+                                col,
+                                line_scale,
+                                scale_origin,
+                            );
                         }
                         row_y += row.height;
                     }
@@ -1286,16 +1338,21 @@ fn paint_active_line_cover_colored_words(
     origin_y: f32,
     style: &TextStyle,
     pos_secs: f64,
+    focus_t: f32,
     lyric_accent: Color,
     lyric_aura: Color,
     alpha_mul: f32,
 ) {
+    let total_h: f32 = rows.iter().map(|r| r.height).sum();
+    let line_scale = 0.90 + 0.22 * focus_t;
+    let scale_origin = vec2(origin_x, origin_y + total_h * 0.5);
+
     let mut row_y = origin_y;
     for row in rows {
         for &(w_idx, x_off, word_w) in &row.words {
             let word = &line.words[w_idx];
             let dur = (word.end_secs - word.start_secs).max(0.24);
-            let pre_lead = 0.14_f64;
+            let pre_lead = 0.16_f64;
             let raw_t = ((pos_secs - (word.start_secs - pre_lead)) / (dur + pre_lead)) as f32;
             let bloom = smoothstep01(raw_t);
 
@@ -1306,34 +1363,44 @@ fn paint_active_line_cover_colored_words(
             };
 
             let wx = origin_x + x_off;
-            let lift = is_singing_pulse * 2.8 + bloom * 0.8;
+            let lift = (is_singing_pulse * 2.6 + bloom * 0.8) * focus_t;
             let layout = ui.ctx.text.layout(&word.text, style);
 
-            let dim_col = lyric_accent.alpha(0.26 * alpha_mul);
+            let dim_col = Color::WHITE
+                .lerp(lyric_accent, focus_t)
+                .alpha((0.36 - 0.10 * focus_t) * alpha_mul);
             let lit_col = lyric_accent.alpha(alpha_mul);
             let col = dim_col.lerp(lit_col, bloom);
 
             let mut p = ui.ctx.painter(ui.layer, clip_rect);
             if is_singing_pulse > 0.04 {
+                let scaled_wx = scale_origin.x + (wx - scale_origin.x) * line_scale;
+                let scaled_wy = scale_origin.y + (row_y - lift - scale_origin.y) * line_scale;
                 let glow_r = Rect::from_min_size(
-                    vec2(wx - 6.0, row_y - lift + 3.0),
-                    vec2(word_w + 12.0, style.size * 1.02),
+                    vec2(scaled_wx - 6.0, scaled_wy + 3.0),
+                    vec2(word_w * line_scale + 12.0, style.size * line_scale),
                 );
                 p.shadow(
                     glow_r,
                     Corner::Capsule,
                     22.0,
-                    lyric_aura.alpha(0.26 * is_singing_pulse * alpha_mul),
+                    lyric_aura.alpha(0.26 * is_singing_pulse * focus_t * alpha_mul),
                 );
             }
-            p.text(vec2(wx, row_y - lift), &layout, col);
+            p.text_scaled(
+                vec2(wx, row_y - lift),
+                &layout,
+                col,
+                line_scale,
+                scale_origin,
+            );
         }
         row_y += row.height;
     }
 }
 
-/// Disperses every finished sung line **letter-by-letter** outward & upward with GPU per-glyph blur
-/// and smoothly fades alpha all the way down to `0.0` (completely dissolving away).
+/// Disperses every finished sung line **letter-by-letter** slowly & far outward and upward
+/// with GPU per-glyph blur and smoothly fades alpha all the way down to `0.0`.
 #[allow(clippy::too_many_arguments)]
 fn paint_letter_scattered_past_line(
     ui: &mut Ui,
@@ -1349,14 +1416,14 @@ fn paint_letter_scattered_past_line(
     final_alpha: f32,
 ) {
     let mut row_y = origin_y;
-    let blur_px = (scatter * 4.2).clamp(0.0, 4.4);
-    let col = lyric_accent.lerp(Color::WHITE, 0.35).alpha(final_alpha);
+    let blur_px = (scatter * 4.8).clamp(0.0, 5.0);
+    let col = lyric_accent.lerp(Color::WHITE, 0.30).alpha(final_alpha);
 
     for row in rows {
         let half_row = (row.row_width * 0.5).max(1.0);
         for &(w_idx, x_off, _) in &row.words {
             let word = &line.words[w_idx];
-            if scatter <= 0.015 {
+            if scatter <= 0.01 {
                 let layout = ui.ctx.text.layout(&word.text, style);
                 let mut p = ui.ctx.painter(ui.layer, clip_rect);
                 p.text(vec2(origin_x + x_off, row_y), &layout, col);
@@ -1373,9 +1440,9 @@ fn paint_letter_scattered_past_line(
                 let (sx, sy) = letter_scatter_seed(line_idx, w_idx, ci);
                 let rel_x = ((cx + ch_w * 0.5) - half_row) / half_row;
 
-                // Each individual letter floats outward & upward along its own silky trajectory
-                let drift_x = (rel_x * 48.0 + sx * 34.0) * scatter;
-                let drift_y = -(10.0 + sy.abs() * 34.0 + sx.abs() * 10.0) * scatter;
+                // Each individual letter drifts slowly & far outward/upward like weightless dust
+                let drift_x = (rel_x * 115.0 + sx * 82.0) * scatter;
+                let drift_y = -(26.0 + sy.abs() * 88.0 + sx.abs() * 24.0) * scatter;
                 let pos = vec2(origin_x + cx + drift_x, row_y + drift_y);
 
                 let mut p = ui.ctx.painter(ui.layer, clip_rect);

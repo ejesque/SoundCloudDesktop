@@ -222,9 +222,10 @@ impl Thumb {
 }
 
 /// Where the thumb is drawn.
-pub fn thumb_rect(ctx: &Context, center: Vec2, f: &ThumbFrame) -> Rect {
-    let r = Rect::from_center_size(center, f.size);
-    if f.at_rest { r.snap(ctx.pixels_per_point) } else { r }
+/// Never snaps min/max independently to whole pixels, so advancing playback progress glides
+/// smoothly at a constant subpixel width without oscillating `N px -> N+1 px -> N px`.
+pub fn thumb_rect(_ctx: &Context, center: Vec2, f: &ThumbFrame) -> Rect {
+    Rect::from_center_size(center, f.size)
 }
 
 /// Glass of a droplet: solid knob at rest, clear lens when lifted. `k` is the
