@@ -32,6 +32,7 @@ pub fn show_navbar(
     search_input: &mut String,
     search_history: &[String],
     focus_search_requested: &mut bool,
+    slide_visibility: f32,
     me: Option<&User>,
     browser_auth_active: bool,
     unread_notifications: usize,
@@ -43,10 +44,15 @@ pub fn show_navbar(
     any_text_focused: &mut bool,
     actions: &mut Vec<AppAction>,
 ) {
+    let vis = slide_visibility.clamp(0.0, 1.0);
+    if vis <= 0.01 {
+        return;
+    }
     let screen = ctx.screen;
+    let slide_y = -(1.0 - vis) * (NAVBAR_HEIGHT + NAVBAR_TOP_MARGIN + 22.0);
     let bar_rect = rect(
         BAR_SIDE_MARGIN,
-        NAVBAR_TOP_MARGIN,
+        NAVBAR_TOP_MARGIN + slide_y,
         (screen.width() - BAR_SIDE_MARGIN * 2.0).max(320.0),
         NAVBAR_HEIGHT,
     );
@@ -63,6 +69,7 @@ pub fn show_navbar(
         .padding(0.0)
         .order(Order::Bar)
         .show(ctx, |ui| {
+            ui.opacity = vis;
             // Lowest-priority interactive hit rect across the full header bar for frameless window drag
             let drag_resp = ui.interact(ui.make_id("window_drag_area"), bar_rect, Sense::Drag);
             if drag_resp.double_clicked {

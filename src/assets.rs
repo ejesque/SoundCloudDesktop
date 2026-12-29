@@ -68,6 +68,7 @@ pub enum Icon {
     FullscreenExit,
     Eye,
     EyeOff,
+    Music,
 
     // Utility, VPN & CRUD
     Plus,
@@ -102,7 +103,7 @@ impl Icon {
     pub const RESTORE: Self = Self::Copy;
     pub const CLOSE: Self = Self::X;
 
-    /// Complete list of all 43 embedded icons.
+    /// Complete list of all 44 embedded icons.
     pub const ALL: &'static [Self] = &[
         Self::Home,
         Self::Rss,
@@ -132,6 +133,7 @@ impl Icon {
         Self::FullscreenExit,
         Self::Eye,
         Self::EyeOff,
+        Self::Music,
         Self::Plus,
         Self::Share2,
         Self::ExternalLink,
@@ -180,6 +182,7 @@ impl Icon {
             Self::FullscreenExit => "fullscreen-exit",
             Self::Eye => "eye",
             Self::EyeOff => "eye-off",
+            Self::Music => "music",
             Self::Plus => "plus",
             Self::Share2 => "share-2",
             Self::ExternalLink => "external-link",
@@ -229,6 +232,7 @@ impl Icon {
             "fullscreen-exit" | "exit-fullscreen" => Some(Self::FullscreenExit),
             "eye" | "show-ui" => Some(Self::Eye),
             "eye-off" | "hide-ui" => Some(Self::EyeOff),
+            "music" | "note" => Some(Self::Music),
             "plus" | "add" => Some(Self::Plus),
             "share-2" | "share" => Some(Self::Share2),
             "external-link" | "open-external" => Some(Self::ExternalLink),
@@ -279,6 +283,7 @@ impl Icon {
             Self::FullscreenExit => include_bytes!("../assets/icons/fullscreen-exit.png"),
             Self::Eye => include_bytes!("../assets/icons/eye.png"),
             Self::EyeOff => include_bytes!("../assets/icons/eye-off.png"),
+            Self::Music => include_bytes!("../assets/icons/music.png"),
             Self::Plus => include_bytes!("../assets/icons/plus.png"),
             Self::Share2 => include_bytes!("../assets/icons/share-2.png"),
             Self::ExternalLink => include_bytes!("../assets/icons/external-link.png"),
@@ -560,7 +565,7 @@ mod tests {
 
     #[test]
     fn all_icons_are_crisp_64x64_white_rgba_pngs_with_zero_halo() {
-        assert_eq!(Icon::ALL.len(), 43);
+        assert_eq!(Icon::ALL.len(), 44);
         assert_eq!(Icon::LOCK, Icon::Lock);
         assert_eq!(Icon::from_name("lock"), Some(Icon::LOCK));
         for &icon in Icon::ALL {

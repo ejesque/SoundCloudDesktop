@@ -3461,26 +3461,25 @@ impl rust_glass::App for SoundCloudApp {
             );
         }
 
-        // 6. Floating Top Header Bar (hidden cleanly in Zen Hide-UI mode)
-        if chrome_visibility > 0.05 {
-            show_navbar(
-                ctx,
-                &self.route,
-                &mut self.search_input,
-                &self.config.search_history,
-                &mut self.focus_search_requested,
-                self.me.as_ref(),
-                self.in_app_auth.is_some(),
-                self.notifications.len(),
-                &self.update_state,
-                &pal,
-                i18n,
-                &mut self.assets,
-                &mut self.images,
-                &mut any_text_focused,
-                &mut actions,
-            );
-        }
+        // 6. Floating Top Header Bar (glides smoothly UP off-screen in Zen Hide-UI mode!)
+        show_navbar(
+            ctx,
+            &self.route,
+            &mut self.search_input,
+            &self.config.search_history,
+            &mut self.focus_search_requested,
+            chrome_visibility,
+            self.me.as_ref(),
+            self.in_app_auth.is_some(),
+            self.notifications.len(),
+            &self.update_state,
+            &pal,
+            i18n,
+            &mut self.assets,
+            &mut self.images,
+            &mut any_text_focused,
+            &mut actions,
+        );
 
         // 7. Floating Bottom Player Bar (glides smoothly up from the bottom on hover in Zen mode!)
         show_player_bar(

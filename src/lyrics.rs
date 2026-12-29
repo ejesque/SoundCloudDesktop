@@ -103,6 +103,7 @@ impl TrackLyrics {
     }
 
     /// Returns the active synchronized line index at `lyric_pos_secs` (or `None` before the first line).
+    #[allow(dead_code)]
     pub fn active_line_index(&self, lyric_pos_secs: f64) -> Option<usize> {
         if self.synced.is_empty() {
             return None;

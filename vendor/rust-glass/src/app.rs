@@ -741,7 +741,15 @@ impl<A: App> Host<A> {
                     }
                 }
                 HostCommand::ToggleMaximize => {
-                    if let Some(l) = &self.live {
+                    let is_fs = self
+                        .live
+                        .as_ref()
+                        .is_some_and(|l| l.window.fullscreen().is_some());
+                    if is_fs {
+                        // Exiting fullscreen cleanly avoids Win32 SW_MAXIMIZE corruption/clipping
+                        self.was_maximized_before_fullscreen = false;
+                        self.apply_borderless_fullscreen(false);
+                    } else if let Some(l) = &self.live {
                         let next = !l.window.is_maximized();
                         l.window.set_maximized(next);
                         self.ctx.set_window_maximized_state(next);
@@ -749,56 +757,14 @@ impl<A: App> Host<A> {
                     }
                 }
                 HostCommand::ToggleFullscreen => {
-                    if let Some(l) = &self.live {
-                        let next = l.window.fullscreen().is_none();
-                        if next {
-                            self.was_maximized_before_fullscreen = l.window.is_maximized();
-                            if self.was_maximized_before_fullscreen {
-                                l.window.set_maximized(false);
-                            }
-                            let monitor = l.window.current_monitor();
-                            l.window.set_fullscreen(Some(
-                                winit::window::Fullscreen::Borderless(monitor),
-                            ));
-                        } else {
-                            l.window.set_fullscreen(None);
-                            if self.was_maximized_before_fullscreen {
-                                l.window.set_maximized(true);
-                                self.was_maximized_before_fullscreen = false;
-                            }
-                        }
-                        self.ctx.set_window_fullscreen_state(next);
-                        self.ctx.set_window_maximized_state(l.window.is_maximized());
-                        self.force_present = true;
-                        self.redraw = true;
-                    }
+                    let next = self
+                        .live
+                        .as_ref()
+                        .is_some_and(|l| l.window.fullscreen().is_none());
+                    self.apply_borderless_fullscreen(next);
                 }
                 HostCommand::SetFullscreen(next) => {
-                    if let Some(l) = &self.live {
-                        let cur = l.window.fullscreen().is_some();
-                        if cur != next {
-                            if next {
-                                self.was_maximized_before_fullscreen = l.window.is_maximized();
-                                if self.was_maximized_before_fullscreen {
-                                    l.window.set_maximized(false);
-                                }
-                                let monitor = l.window.current_monitor();
-                                l.window.set_fullscreen(Some(
-                                    winit::window::Fullscreen::Borderless(monitor),
-                                ));
-                            } else {
-                                l.window.set_fullscreen(None);
-                                if self.was_maximized_before_fullscreen {
-                                    l.window.set_maximized(true);
-                                    self.was_maximized_before_fullscreen = false;
-                                }
-                            }
-                            self.ctx.set_window_fullscreen_state(next);
-                            self.ctx.set_window_maximized_state(l.window.is_maximized());
-                            self.force_present = true;
-                            self.redraw = true;
-                        }
-                    }
+                    self.apply_borderless_fullscreen(next);
                 }
                 HostCommand::DragWindow => {
                     if let Some(l) = &self.live {
@@ -816,6 +782,45 @@ impl<A: App> Host<A> {
                 }
             }
         }
+    }
+
+    fn apply_borderless_fullscreen(&mut self, enter: bool) {
+        let Some(l) = &self.live else { return };
+        let cur = l.window.fullscreen().is_some();
+        if cur == enter {
+            return;
+        }
+        if enter {
+            self.was_maximized_before_fullscreen = l.window.is_maximized();
+            if self.was_maximized_before_fullscreen {
+                l.window.set_maximized(false);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                use winit::platform::windows::{CornerPreference, WindowExtWindows};
+                l.window.set_undecorated_shadow(false);
+                l.window.set_corner_preference(CornerPreference::DoNotRound);
+            }
+            let monitor = l.window.current_monitor();
+            l.window
+                .set_fullscreen(Some(winit::window::Fullscreen::Borderless(monitor)));
+        } else {
+            l.window.set_fullscreen(None);
+            #[cfg(target_os = "windows")]
+            if !self.options.decorations {
+                use winit::platform::windows::{CornerPreference, WindowExtWindows};
+                l.window.set_corner_preference(CornerPreference::Round);
+                l.window.set_undecorated_shadow(true);
+            }
+            if self.was_maximized_before_fullscreen {
+                l.window.set_maximized(true);
+                self.was_maximized_before_fullscreen = false;
+            }
+        }
+        self.ctx.set_window_fullscreen_state(enter);
+        self.ctx.set_window_maximized_state(l.window.is_maximized());
+        self.force_present = true;
+        self.redraw = true;
     }
 
     fn key(&mut self, k: &WKey, physical: PhysicalKey, shortcut_mod: bool) -> Option<Key> {
