@@ -264,6 +264,10 @@ pub enum HostCommand {
     Minimize,
     /// Toggle the window between maximized and restored states.
     ToggleMaximize,
+    /// Toggle true borderless OS fullscreen mode.
+    ToggleFullscreen,
+    /// Explicitly enter or leave borderless OS fullscreen mode.
+    SetFullscreen(bool),
     /// Begin an interactive OS window drag (for frameless custom titlebars).
     DragWindow,
     /// Begin an interactive OS window resize from the given edge or corner.
@@ -404,6 +408,8 @@ pub struct Context {
     taken: Vec<(Id, u64)>,
     /// Whether the host window is currently maximized.
     window_maximized: bool,
+    /// Whether the host window is currently in OS borderless fullscreen.
+    window_fullscreen: bool,
     /// Whether the host window currently has keyboard/OS focus.
     window_focused: bool,
     /// Whether the host window is completely occluded by other windows.
@@ -509,6 +515,7 @@ impl Context {
             min_window: None,
             taken: Vec::new(),
             window_maximized: false,
+            window_fullscreen: false,
             window_focused: true,
             window_occluded: false,
         }
@@ -1938,6 +1945,22 @@ impl Context {
     /// Updates the cached maximized state from the host window.
     pub(crate) fn set_window_maximized_state(&mut self, maximized: bool) {
         self.window_maximized = maximized;
+    }
+    /// Toggles borderless OS fullscreen mode on the host window.
+    pub fn toggle_fullscreen_window(&mut self) {
+        self.host_commands.push(HostCommand::ToggleFullscreen);
+    }
+    /// Explicitly sets borderless OS fullscreen mode on the host window.
+    pub fn set_fullscreen_window(&mut self, fullscreen: bool) {
+        self.host_commands.push(HostCommand::SetFullscreen(fullscreen));
+    }
+    /// Returns `true` when the host window is in OS fullscreen mode.
+    pub fn is_window_fullscreen(&self) -> bool {
+        self.window_fullscreen
+    }
+    /// Updates the cached fullscreen state from the host window.
+    pub(crate) fn set_window_fullscreen_state(&mut self, fullscreen: bool) {
+        self.window_fullscreen = fullscreen;
     }
     /// Returns `true` when the host window currently has OS focus.
     pub fn is_window_focused(&self) -> bool {

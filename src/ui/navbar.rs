@@ -827,7 +827,7 @@ fn nav_icon_or_label(
 
 /// Invisible 5px edge & 10px corner frameless window resize handles (active only when restored).
 pub fn show_window_resize_handles(ctx: &mut Context) {
-    if ctx.is_window_maximized() {
+    if ctx.is_window_maximized() || ctx.is_window_fullscreen() {
         return;
     }
     let s = ctx.screen;

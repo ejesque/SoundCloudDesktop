@@ -15,6 +15,7 @@ pub struct LyricWord {
 
 impl LyricWord {
     /// Returns smooth 0.0..=1.0 progress across this word at playback position `pos_secs`.
+    #[allow(dead_code)]
     pub fn progress_at(&self, pos_secs: f64) -> f32 {
         if pos_secs <= self.start_secs {
             return 0.0;

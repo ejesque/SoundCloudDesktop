@@ -500,6 +500,8 @@ impl<A: App> Host<A> {
         let events = std::mem::take(&mut self.events);
         let time = (now - self.start).as_secs_f64();
         self.ctx.set_window_maximized_state(live.window.is_maximized());
+        self.ctx
+            .set_window_fullscreen_state(live.window.fullscreen().is_some());
         self.ctx.set_window_visibility_state(self.focused, self.occluded);
         run_ui(&mut self.ctx, &mut self.app, &self.info, size, ppp, time, &events);
         if self.occluded {
@@ -741,6 +743,32 @@ impl<A: App> Host<A> {
                         l.window.set_maximized(next);
                         self.ctx.set_window_maximized_state(next);
                         self.redraw = true;
+                    }
+                }
+                HostCommand::ToggleFullscreen => {
+                    if let Some(l) = &self.live {
+                        let next = l.window.fullscreen().is_none();
+                        l.window.set_fullscreen(if next {
+                            Some(winit::window::Fullscreen::Borderless(None))
+                        } else {
+                            None
+                        });
+                        self.ctx.set_window_fullscreen_state(next);
+                        self.redraw = true;
+                    }
+                }
+                HostCommand::SetFullscreen(next) => {
+                    if let Some(l) = &self.live {
+                        let cur = l.window.fullscreen().is_some();
+                        if cur != next {
+                            l.window.set_fullscreen(if next {
+                                Some(winit::window::Fullscreen::Borderless(None))
+                            } else {
+                                None
+                            });
+                            self.ctx.set_window_fullscreen_state(next);
+                            self.redraw = true;
+                        }
                     }
                 }
                 HostCommand::DragWindow => {

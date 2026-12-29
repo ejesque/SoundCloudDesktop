@@ -63,6 +63,9 @@ pub enum Icon {
     VolumeX,
     ListMusic,
     Lyrics,
+    Minimize2,
+    Eye,
+    EyeOff,
 
     // Utility, VPN & CRUD
     Plus,
@@ -97,7 +100,7 @@ impl Icon {
     pub const RESTORE: Self = Self::Copy;
     pub const CLOSE: Self = Self::X;
 
-    /// Complete list of all 38 embedded icons.
+    /// Complete list of all 41 embedded icons.
     pub const ALL: &'static [Self] = &[
         Self::Home,
         Self::Rss,
@@ -122,6 +125,9 @@ impl Icon {
         Self::VolumeX,
         Self::ListMusic,
         Self::Lyrics,
+        Self::Minimize2,
+        Self::Eye,
+        Self::EyeOff,
         Self::Plus,
         Self::Share2,
         Self::ExternalLink,
@@ -165,6 +171,9 @@ impl Icon {
             Self::VolumeX => "volume-x",
             Self::ListMusic => "list-music",
             Self::Lyrics => "lyrics",
+            Self::Minimize2 => "minimize-2",
+            Self::Eye => "eye",
+            Self::EyeOff => "eye-off",
             Self::Plus => "plus",
             Self::Share2 => "share-2",
             Self::ExternalLink => "external-link",
@@ -208,7 +217,10 @@ impl Icon {
             "volume-1" | "volume-low" => Some(Self::Volume1),
             "volume-x" | "mute" | "muted" => Some(Self::VolumeX),
             "list-music" | "queue" => Some(Self::ListMusic),
-            "lyrics" | "mic" => Some(Self::Lyrics),
+            "lyrics" | "mic" | "maximize-2" | "fullscreen" => Some(Self::Lyrics),
+            "minimize-2" | "exit-fullscreen" => Some(Self::Minimize2),
+            "eye" | "show-ui" => Some(Self::Eye),
+            "eye-off" | "hide-ui" => Some(Self::EyeOff),
             "plus" | "add" => Some(Self::Plus),
             "share-2" | "share" => Some(Self::Share2),
             "external-link" | "open-external" => Some(Self::ExternalLink),
@@ -254,6 +266,9 @@ impl Icon {
             Self::VolumeX => include_bytes!("../assets/icons/volume-x.png"),
             Self::ListMusic => include_bytes!("../assets/icons/list-music.png"),
             Self::Lyrics => include_bytes!("../assets/icons/lyrics.png"),
+            Self::Minimize2 => include_bytes!("../assets/icons/minimize-2.png"),
+            Self::Eye => include_bytes!("../assets/icons/eye.png"),
+            Self::EyeOff => include_bytes!("../assets/icons/eye-off.png"),
             Self::Plus => include_bytes!("../assets/icons/plus.png"),
             Self::Share2 => include_bytes!("../assets/icons/share-2.png"),
             Self::ExternalLink => include_bytes!("../assets/icons/external-link.png"),
@@ -535,7 +550,7 @@ mod tests {
 
     #[test]
     fn all_icons_are_crisp_64x64_white_rgba_pngs_with_zero_halo() {
-        assert_eq!(Icon::ALL.len(), 38);
+        assert_eq!(Icon::ALL.len(), 41);
         assert_eq!(Icon::LOCK, Icon::Lock);
         assert_eq!(Icon::from_name("lock"), Some(Icon::LOCK));
         for &icon in Icon::ALL {

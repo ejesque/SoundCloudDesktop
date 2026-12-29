@@ -199,7 +199,9 @@ pub struct SoundCloudApp {
 
     // Immersive Lyrics Mode ("Now Playing")
     lyrics_open: bool,
+    lyrics_hide_ui: bool,
     lyrics_spring: Spring,
+    lyrics_chrome_spring: Spring,
     lyrics_cache: HashMap<u64, LyricsLoadState>,
     lyrics_view_state: LyricsViewState,
 
@@ -323,7 +325,9 @@ impl SoundCloudApp {
             notifications_loading: false,
             update_state: UpdateState::Idle,
             lyrics_open: false,
+            lyrics_hide_ui: false,
             lyrics_spring: Spring::new(0.0),
+            lyrics_chrome_spring: Spring::new(1.0),
             lyrics_cache: HashMap::new(),
             lyrics_view_state: LyricsViewState::default(),
             queue: Vec::new(),
@@ -609,6 +613,7 @@ impl SoundCloudApp {
 
     fn set_route(&mut self, next: Route, push_history: bool) {
         self.lyrics_open = false;
+        self.lyrics_hide_ui = false;
         if self.route != next {
             let subtab_only = is_subtab_switch(&self.route, &next);
             if push_history {
@@ -1347,10 +1352,27 @@ impl SoundCloudApp {
                     self.lyrics_open = !self.lyrics_open;
                     if self.lyrics_open {
                         self.ensure_lyrics_loaded_for_current(false);
+                    } else {
+                        self.lyrics_hide_ui = false;
+                        if ctx.is_window_fullscreen() {
+                            ctx.set_fullscreen_window(false);
+                        }
                     }
                 }
                 AppAction::CloseLyricsMode => {
                     self.lyrics_open = false;
+                    self.lyrics_hide_ui = false;
+                    if ctx.is_window_fullscreen() {
+                        ctx.set_fullscreen_window(false);
+                    }
+                }
+                AppAction::ToggleLyricsHideUi => {
+                    if self.lyrics_open {
+                        self.lyrics_hide_ui = !self.lyrics_hide_ui;
+                    }
+                }
+                AppAction::ToggleFullscreen => {
+                    ctx.toggle_fullscreen_window();
                 }
                 AppAction::RemoveSearchHistoryItem(query) => {
                     self.config.remove_search_history(&query);
@@ -2253,8 +2275,24 @@ impl SoundCloudApp {
             return;
         }
 
-        if ctx.input.key_once(Key::Escape) && self.lyrics_open {
-            actions.push(AppAction::CloseLyricsMode);
+        if ctx.input.key_once(Key::Escape) {
+            if self.lyrics_hide_ui {
+                actions.push(AppAction::ToggleLyricsHideUi);
+                return;
+            } else if ctx.is_window_fullscreen() {
+                actions.push(AppAction::ToggleFullscreen);
+                return;
+            } else if self.lyrics_open {
+                actions.push(AppAction::CloseLyricsMode);
+                return;
+            }
+        }
+        if self.lyrics_open && (ctx.input.key_once(Key::Char('h')) || ctx.input.key_once(Key::Char('р'))) {
+            actions.push(AppAction::ToggleLyricsHideUi);
+            return;
+        }
+        if self.lyrics_open && (ctx.input.key_once(Key::Char('f')) || ctx.input.key_once(Key::Char('а'))) {
+            actions.push(AppAction::ToggleFullscreen);
             return;
         }
         if ctx.input.key_once(Key::Space) {
@@ -2941,6 +2979,11 @@ impl rust_glass::App for SoundCloudApp {
         // 5. Main Scrollable Content Region with smooth view cross-fade + 12px slide-up transition!
         //    (Sub-tab switches in Profile & Library keep the full page stationary and only fade inner body.)
         let lyrics_target = if self.lyrics_open { 1.0 } else { 0.0 };
+        let chrome_target = if self.lyrics_open && self.lyrics_hide_ui {
+            0.0
+        } else {
+            1.0
+        };
         if self.config.smooth_animations {
             if self
                 .lyrics_spring
@@ -2948,10 +2991,19 @@ impl rust_glass::App for SoundCloudApp {
             {
                 ctx.request_repaint();
             }
+            if self.lyrics_chrome_spring.step(
+                chrome_target,
+                ctx.tuning(Tuning::new(0.28, 0.92)),
+                ctx.dt,
+            ) {
+                ctx.request_repaint();
+            }
         } else {
             self.lyrics_spring = Spring::new(lyrics_target);
+            self.lyrics_chrome_spring = Spring::new(chrome_target);
         }
         let lyrics_presence = self.lyrics_spring.value.clamp(0.0, 1.0);
+        let chrome_visibility = self.lyrics_chrome_spring.value.clamp(0.0, 1.0);
 
         if self.route_spring.step(1.0, ctx.tuning(Tuning::new(0.24, 0.92)), ctx.dt) {
             ctx.request_repaint();
@@ -3354,6 +3406,8 @@ impl rust_glass::App for SoundCloudApp {
             show_lyrics_overlay(
                 ctx,
                 lyrics_presence,
+                self.lyrics_hide_ui,
+                chrome_visibility,
                 cur_track_clone.as_ref(),
                 cur_lyrics,
                 snap.position_secs,
@@ -3374,45 +3428,46 @@ impl rust_glass::App for SoundCloudApp {
             );
         }
 
-        // 6. Floating Smoked Liquid Glass Top Header Bar + Custom Pill Window Controls
-        show_navbar(
-            ctx,
-            &self.route,
-            &mut self.search_input,
-            &self.config.search_history,
-            &mut self.focus_search_requested,
-            self.me.as_ref(),
-            self.in_app_auth.is_some(),
-            self.notifications.len(),
-            &self.update_state,
-            &pal,
-            i18n,
-            &mut self.assets,
-            &mut self.images,
-            &mut any_text_focused,
-            &mut actions,
-        );
+        // 6 & 7. Floating Top Header Bar & Bottom Player Bar (hidden cleanly in Zen Hide-UI mode!)
+        if chrome_visibility > 0.05 {
+            show_navbar(
+                ctx,
+                &self.route,
+                &mut self.search_input,
+                &self.config.search_history,
+                &mut self.focus_search_requested,
+                self.me.as_ref(),
+                self.in_app_auth.is_some(),
+                self.notifications.len(),
+                &self.update_state,
+                &pal,
+                i18n,
+                &mut self.assets,
+                &mut self.images,
+                &mut any_text_focused,
+                &mut actions,
+            );
 
-        // 7. Floating Smoked Liquid Glass Bottom Player Bar (with dark orange contrast shield!)
-        show_player_bar(
-            ctx,
-            cur_track_clone.as_ref(),
-            &snap,
-            self.loading_playlist_key.is_some(),
-            cur_liked,
-            self.shuffle,
-            self.repeat,
-            self.config.volume,
-            self.config.muted,
-            self.lyrics_open,
-            self.queue_drawer_open,
-            self.queue.len(),
-            &pal,
-            i18n,
-            &mut self.assets,
-            &mut self.images,
-            &mut actions,
-        );
+            show_player_bar(
+                ctx,
+                cur_track_clone.as_ref(),
+                &snap,
+                self.loading_playlist_key.is_some(),
+                cur_liked,
+                self.shuffle,
+                self.repeat,
+                self.config.volume,
+                self.config.muted,
+                self.lyrics_open,
+                self.queue_drawer_open,
+                self.queue.len(),
+                &pal,
+                i18n,
+                &mut self.assets,
+                &mut self.images,
+                &mut actions,
+            );
+        }
 
         // 8. Smoothly Animated Floating Liquid Glass "Next Up" Queue Drawer (called every frame!)
         show_queue_drawer(
