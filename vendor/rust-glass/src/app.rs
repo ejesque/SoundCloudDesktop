@@ -327,6 +327,8 @@ struct Host<A: App> {
     occluded: bool,
     /// Forces a swapchain present even when damage is empty (first frame / resize / unocclude).
     force_present: bool,
+    /// Remembers whether the window was maximized before entering borderless fullscreen.
+    was_maximized_before_fullscreen: bool,
 }
 
 /// Opens a window and runs `app` until the window closes.
@@ -360,6 +362,7 @@ pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
         focused: true,
         occluded: false,
         force_present: true,
+        was_maximized_before_fullscreen: false,
     };
     el.run_app(&mut host).map_err(|e| e.to_string())?;
     match host.error {
@@ -748,12 +751,25 @@ impl<A: App> Host<A> {
                 HostCommand::ToggleFullscreen => {
                     if let Some(l) = &self.live {
                         let next = l.window.fullscreen().is_none();
-                        l.window.set_fullscreen(if next {
-                            Some(winit::window::Fullscreen::Borderless(None))
+                        if next {
+                            self.was_maximized_before_fullscreen = l.window.is_maximized();
+                            if self.was_maximized_before_fullscreen {
+                                l.window.set_maximized(false);
+                            }
+                            let monitor = l.window.current_monitor();
+                            l.window.set_fullscreen(Some(
+                                winit::window::Fullscreen::Borderless(monitor),
+                            ));
                         } else {
-                            None
-                        });
+                            l.window.set_fullscreen(None);
+                            if self.was_maximized_before_fullscreen {
+                                l.window.set_maximized(true);
+                                self.was_maximized_before_fullscreen = false;
+                            }
+                        }
                         self.ctx.set_window_fullscreen_state(next);
+                        self.ctx.set_window_maximized_state(l.window.is_maximized());
+                        self.force_present = true;
                         self.redraw = true;
                     }
                 }
@@ -761,12 +777,25 @@ impl<A: App> Host<A> {
                     if let Some(l) = &self.live {
                         let cur = l.window.fullscreen().is_some();
                         if cur != next {
-                            l.window.set_fullscreen(if next {
-                                Some(winit::window::Fullscreen::Borderless(None))
+                            if next {
+                                self.was_maximized_before_fullscreen = l.window.is_maximized();
+                                if self.was_maximized_before_fullscreen {
+                                    l.window.set_maximized(false);
+                                }
+                                let monitor = l.window.current_monitor();
+                                l.window.set_fullscreen(Some(
+                                    winit::window::Fullscreen::Borderless(monitor),
+                                ));
                             } else {
-                                None
-                            });
+                                l.window.set_fullscreen(None);
+                                if self.was_maximized_before_fullscreen {
+                                    l.window.set_maximized(true);
+                                    self.was_maximized_before_fullscreen = false;
+                                }
+                            }
                             self.ctx.set_window_fullscreen_state(next);
+                            self.ctx.set_window_maximized_state(l.window.is_maximized());
+                            self.force_present = true;
                             self.redraw = true;
                         }
                     }

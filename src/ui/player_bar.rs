@@ -33,6 +33,8 @@ pub fn show_player_bar(
     volume: f32,
     muted: bool,
     lyrics_open: bool,
+    lyrics_hide_ui: bool,
+    slide_visibility: f32,
     queue_open: bool,
     queue_len: usize,
     pal: &SoundCloudPalette,
@@ -41,10 +43,15 @@ pub fn show_player_bar(
     images: &mut ImageCache,
     actions: &mut Vec<AppAction>,
 ) {
+    let vis = slide_visibility.clamp(0.0, 1.0);
+    if vis <= 0.01 {
+        return;
+    }
     let screen = ctx.screen;
+    let slide_y = (1.0 - vis) * (PLAYER_BAR_HEIGHT + PLAYER_BAR_BOTTOM_MARGIN + 26.0);
     let bar_rect = rect(
         BAR_SIDE_MARGIN,
-        screen.max.y - PLAYER_BAR_HEIGHT - PLAYER_BAR_BOTTOM_MARGIN,
+        screen.max.y - PLAYER_BAR_HEIGHT - PLAYER_BAR_BOTTOM_MARGIN + slide_y,
         (screen.width() - BAR_SIDE_MARGIN * 2.0).max(320.0),
         PLAYER_BAR_HEIGHT,
     );
@@ -59,6 +66,7 @@ pub fn show_player_bar(
         .padding(0.0)
         .order(Order::Bar)
         .show(ctx, |ui| {
+            ui.opacity = vis;
             let inner = bar_rect.shrink2(vec2(16.0, 0.0));
 
             // 1. Left zone: Transport Controls anchored to the left edge
@@ -330,13 +338,87 @@ pub fn show_player_bar(
                     );
                 }
 
-                // Icon-only Lyrics mode toggle button
+                // Now Playing controls live cleanly right in the bottom player bar:
+                // When Now Playing is open: [Hide UI (Eye)] [True OS Fullscreen] [Collapse]
+                // When browsing normally: single clean [Expand] icon button
+                if lyrics_open {
+                    if icon_button_png(
+                        ui,
+                        assets,
+                        if lyrics_hide_ui {
+                            AppIcon::Eye
+                        } else {
+                            AppIcon::EyeOff
+                        },
+                        Vec2::splat(30.0),
+                        16.0,
+                        if lyrics_hide_ui {
+                            SC_ORANGE
+                        } else {
+                            pal.text_secondary
+                        },
+                        if lyrics_hide_ui {
+                            SC_ORANGE
+                        } else {
+                            pal.text_primary
+                        },
+                        if lyrics_hide_ui {
+                            SC_ORANGE.alpha(0.18)
+                        } else {
+                            pal.surface_hover
+                        },
+                        true,
+                    )
+                    .clicked
+                    {
+                        actions.push(AppAction::ToggleLyricsHideUi);
+                    }
+
+                    let is_fs = ui.ctx.is_window_fullscreen();
+                    if icon_button_png(
+                        ui,
+                        assets,
+                        if is_fs {
+                            AppIcon::FullscreenExit
+                        } else {
+                            AppIcon::Fullscreen
+                        },
+                        Vec2::splat(30.0),
+                        16.0,
+                        if is_fs {
+                            SC_ORANGE
+                        } else {
+                            pal.text_secondary
+                        },
+                        if is_fs {
+                            SC_ORANGE
+                        } else {
+                            pal.text_primary
+                        },
+                        if is_fs {
+                            SC_ORANGE.alpha(0.18)
+                        } else {
+                            pal.surface_hover
+                        },
+                        true,
+                    )
+                    .clicked
+                    {
+                        actions.push(AppAction::ToggleFullscreen);
+                    }
+                }
+
+                // Expand / Collapse Now Playing & Lyrics mode icon button
                 if icon_button_png(
                     ui,
                     assets,
-                    AppIcon::Lyrics,
+                    if lyrics_open {
+                        AppIcon::Minimize2
+                    } else {
+                        AppIcon::Lyrics
+                    },
                     Vec2::splat(30.0),
-                    16.0,
+                    15.5,
                     if lyrics_open {
                         SC_ORANGE
                     } else {

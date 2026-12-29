@@ -51,8 +51,8 @@ impl LyricsViewState {
 
     fn update_spectrum(&mut self, raw: &[f32; SPECTRUM_BANDS], is_playing: bool, dt: f32) {
         let dt = dt.clamp(0.001, 0.08);
-        let attack = 1.0 - (-dt * 26.0).exp();
-        let release = 1.0 - (-dt * 8.2).exp();
+        let attack = 1.0 - (-dt * 24.0).exp();
+        let release = 1.0 - (-dt * 7.8).exp();
         for i in 0..SPECTRUM_BANDS {
             let target = if is_playing {
                 raw[i].clamp(0.0, 1.0)
@@ -68,19 +68,22 @@ impl LyricsViewState {
 }
 
 /// Full-viewport Apple-Music-style immersive Now Playing & Synced Lyrics Mode.
-/// - Radial 56-ray FFT frequency spectrum radiating smoothly around the entire cover artwork border.
-/// - Large smooth word-by-word blooming lyrics with a mist/dissolve scatter effect on finished lines.
-/// - Smoothly auto-centers artwork + wrapped title + radial spectrum when lyrics are unavailable.
-/// - Built-in Zen Hide-UI toggle (hides navbar, player bar & chrome) + true OS borderless Fullscreen toggle.
+/// - Continuous unbroken 360-degree liquid FFT frequency wave flowing around the cover artwork.
+/// - Large smooth word-by-word blooming lyrics with automatic duration-ratio tempo sync for
+///   slowed & sped-up uploads + dissolving mist scatter effect on finished lines.
+/// - Smoothly auto-centers artwork + wrapped title + liquid wave when lyrics are unavailable.
+/// - Zero floating top-right chrome: Eye (Hide UI), Fullscreen, and Collapse live cleanly in the
+///   bottom player bar, which glides smoothly up from the bottom edge on hover in Zen mode.
 #[allow(clippy::too_many_arguments)]
 pub fn show_lyrics_overlay(
     ctx: &mut Context,
     presence: f32,
-    ui_hidden: bool,
-    chrome_visibility: f32,
+    navbar_visibility: f32,
+    player_bar_visibility: f32,
     current_track: Option<&Track>,
     lyrics_state: Option<&LyricsLoadState>,
     position_secs: f64,
+    actual_duration_secs: f64,
     is_playing: bool,
     bass_level: f32,
     beat_pulse: f32,
@@ -105,9 +108,8 @@ pub fn show_lyrics_overlay(
     view_state.update_spectrum(spectrum, is_playing, ctx.dt);
 
     let screen = ctx.screen;
-    // Smoothly expand stage to full edge-to-edge screen when UI chrome is hidden!
-    let top_inset = (NAVBAR_TOP_MARGIN + NAVBAR_HEIGHT + 8.0) * chrome_visibility;
-    let bot_inset = (PLAYER_BAR_HEIGHT + PLAYER_BAR_BOTTOM_MARGIN + 8.0) * chrome_visibility;
+    let top_inset = (NAVBAR_TOP_MARGIN + NAVBAR_HEIGHT + 8.0) * navbar_visibility;
+    let bot_inset = (PLAYER_BAR_HEIGHT + PLAYER_BAR_BOTTOM_MARGIN + 8.0) * navbar_visibility;
     let top_y = screen.min.y + top_inset;
     let bot_y = (screen.max.y - bot_inset).max(top_y + 200.0);
     let slide_offset = (1.0 - presence) * 26.0;
@@ -165,7 +167,7 @@ pub fn show_lyrics_overlay(
         );
     }
 
-    // 2. Interactive Now Playing / Lyrics Stage
+    // 2. Interactive Now Playing / Lyrics Stage (zero top-right pill!)
     let stage_rect = Rect {
         min: vec2(screen.min.x, top_y + slide_offset),
         max: vec2(screen.max.x, bot_y + slide_offset),
@@ -173,122 +175,6 @@ pub fn show_lyrics_overlay(
     let stage_layer = ctx.layer(Id::new("sc_lyrics_stage_layer"), Order::Content);
     let mut ui = Ui::new(ctx, stage_layer, Id::new("sc_lyrics_stage_ui"), stage_rect);
     ui.opacity = presence;
-
-    // 3. Top-right sleek floating pill: [Hide UI] [Fullscreen] [Close]
-    //    In Zen Hide-UI mode it ghosts down to 0.07 and wakes smoothly when mouse approaches top-right!
-    let ctrl_w = 114.0;
-    let ctrl_h = 36.0;
-    let ctrl_rect = Rect::from_min_size(
-        vec2(stage_rect.max.x - ctrl_w - 18.0, stage_rect.min.y + 14.0),
-        vec2(ctrl_w, ctrl_h),
-    );
-    let corner_hot_zone = ctrl_rect.expand(44.0);
-    let pointer_near_controls = ui
-        .ctx
-        .input
-        .pointer
-        .map(|pos| corner_hot_zone.contains(pos))
-        .unwrap_or(false);
-    let ctrl_vis = ui.ctx.animate_bool(
-        Id::new("lyrics_ctrl_pill_vis"),
-        !ui_hidden || pointer_near_controls,
-        Tuning::SMOOTH,
-    );
-    let ctrl_alpha = if ui_hidden {
-        (0.07 + 0.93 * ctrl_vis) * presence
-    } else {
-        presence
-    };
-    let is_fullscreen = ui.ctx.is_window_fullscreen();
-
-    {
-        let mut p = ui.painter();
-        p.fill(
-            ctrl_rect,
-            Corner::Capsule,
-            rgba8(10, 10, 16, 168).alpha(ctrl_alpha * 0.72),
-        );
-        p.stroke(
-            ctrl_rect,
-            Corner::Capsule,
-            1.0,
-            rgba8(255, 255, 255, 28).alpha(ctrl_alpha),
-        );
-    }
-
-    let prev_stage_op = ui.opacity;
-    ui.opacity = ctrl_alpha;
-    ui.row_in_rect("lyrics_top_right_controls", ctrl_rect.shrink2(vec2(5.0, 2.0)), |ui| {
-        ui.spacing = 4.0;
-
-        // Hide/Show all UI (Zen Mode)
-        if icon_button_png(
-            ui,
-            assets,
-            if ui_hidden {
-                AppIcon::Eye
-            } else {
-                AppIcon::EyeOff
-            },
-            Vec2::splat(32.0),
-            16.0,
-            if ui_hidden {
-                SC_ORANGE
-            } else {
-                rgba8(210, 210, 224, 215)
-            },
-            Color::WHITE,
-            rgba8(255, 255, 255, 24),
-            true,
-        )
-        .clicked
-        {
-            actions.push(AppAction::ToggleLyricsHideUi);
-        }
-
-        // True borderless OS Fullscreen toggle
-        if icon_button_png(
-            ui,
-            assets,
-            if is_fullscreen {
-                AppIcon::Minimize2
-            } else {
-                AppIcon::Lyrics
-            },
-            Vec2::splat(32.0),
-            15.0,
-            if is_fullscreen {
-                SC_ORANGE
-            } else {
-                rgba8(210, 210, 224, 215)
-            },
-            Color::WHITE,
-            rgba8(255, 255, 255, 24),
-            true,
-        )
-        .clicked
-        {
-            actions.push(AppAction::ToggleFullscreen);
-        }
-
-        // Close Now Playing mode
-        if icon_button_png(
-            ui,
-            assets,
-            AppIcon::CLOSE,
-            Vec2::splat(32.0),
-            15.0,
-            rgba8(210, 210, 224, 215),
-            Color::WHITE,
-            rgba8(255, 255, 255, 24),
-            true,
-        )
-        .clicked
-        {
-            actions.push(AppAction::CloseLyricsMode);
-        }
-    });
-    ui.opacity = prev_stage_op;
 
     let Some(track) = current_track else {
         let empty_r = Rect::from_center_size(stage_rect.center(), vec2(380.0, 90.0));
@@ -306,6 +192,12 @@ pub fn show_lyrics_overlay(
             });
         });
         return;
+    };
+
+    let eff_track_dur = if actual_duration_secs > 10.0 {
+        actual_duration_secs
+    } else {
+        track.effective_duration_ms() as f64 / 1000.0
     };
 
     let pad_x = (stage_rect.width() * 0.055).clamp(28.0, 88.0);
@@ -331,6 +223,7 @@ pub fn show_lyrics_overlay(
         ui.ctx.request_repaint();
     }
     let split_t = view_state.split_spring.value.clamp(0.0, 1.0);
+    let wave_phase = if is_playing { now_time } else { 0.0 };
 
     if wide {
         let gap = (inner.width() * 0.05).clamp(28.0, 64.0);
@@ -350,10 +243,11 @@ pub fn show_lyrics_overlay(
             track,
             active_palette,
             &view_state.smoothed_spectrum,
+            wave_phase,
             is_liked,
             is_reposted,
             centered_mode,
-            chrome_visibility,
+            navbar_visibility,
             is_loading,
             pal,
             assets,
@@ -375,6 +269,7 @@ pub fn show_lyrics_overlay(
                     right_rect,
                     lyrics,
                     position_secs,
+                    eff_track_dur,
                     true,
                     view_state,
                     i18n,
@@ -383,7 +278,6 @@ pub fn show_lyrics_overlay(
             }
         }
     } else if let Some(lyrics) = ready_lyrics {
-        // Narrow window with lyrics: compact header + big lyrics stream below
         let top_h = 112.0;
         let top_rect = Rect::from_min_size(inner.min, vec2(inner.width(), top_h));
         let bot_rect = Rect::from_min_size(
@@ -396,8 +290,9 @@ pub fn show_lyrics_overlay(
             track,
             active_palette,
             &view_state.smoothed_spectrum,
+            wave_phase,
             is_liked,
-            chrome_visibility,
+            navbar_visibility,
             pal,
             assets,
             images,
@@ -408,13 +303,13 @@ pub fn show_lyrics_overlay(
             bot_rect,
             lyrics,
             position_secs,
+            eff_track_dur,
             false,
             view_state,
             i18n,
             actions,
         );
     } else {
-        // Narrow window without lyrics: everything centered cleanly!
         let center_w = inner.width().min(440.0);
         let art_col_rect = Rect::from_min_size(
             vec2(inner.center().x - center_w * 0.5, inner.min.y),
@@ -426,16 +321,27 @@ pub fn show_lyrics_overlay(
             track,
             active_palette,
             &view_state.smoothed_spectrum,
+            wave_phase,
             is_liked,
             is_reposted,
             true,
-            chrome_visibility,
+            navbar_visibility,
             is_loading,
             pal,
             assets,
             images,
             actions,
         );
+    }
+
+    // Subtle hint line at very bottom center when Zen Hide-UI is active and player bar is hidden
+    if navbar_visibility < 0.15 && player_bar_visibility < 0.15 {
+        let hint_r = Rect::from_center_size(
+            vec2(screen.center().x, screen.max.y - 8.0),
+            vec2(46.0, 3.0),
+        );
+        let mut p = ctx.painter(stage_layer, screen);
+        p.fill(hint_r, Corner::Capsule, Color::white(0.14 * presence));
     }
 }
 
@@ -446,6 +352,7 @@ fn paint_artwork_column(
     track: &Track,
     active_palette: Option<[Color; 3]>,
     spectrum: &[f32; SPECTRUM_BANDS],
+    wave_phase: f32,
     is_liked: bool,
     is_reposted: bool,
     centered: bool,
@@ -467,7 +374,6 @@ fn paint_artwork_column(
         bounds.width().clamp(240.0, 380.0)
     };
 
-    // Multi-line wrapped Track Title & Artist (never "..." truncated!)
     let title_style = TextStyle::new(if centered { 25.0 } else { 22.0 })
         .weight(Weight::Bold)
         .wrap(text_w)
@@ -483,20 +389,18 @@ fn paint_artwork_column(
         .y
         .clamp(20.0, 48.0);
 
-    // Reserve clean breathing room around the artwork so the 360-degree radial spectrum rays
-    // radiate freely around all 4 edges without colliding with the title below!
-    let ray_margin = if centered { 42.0 } else { 32.0 };
+    let wave_margin = if centered { 44.0 } else { 34.0 };
     let show_actions = chrome_visibility > 0.05;
     let actions_h = if show_actions { 38.0 } else { 0.0 };
     let extra_h =
-        ray_margin * 2.0 + title_h + artist_h + actions_h + 36.0 + if is_loading_lyrics { 26.0 } else { 0.0 };
+        wave_margin * 2.0 + title_h + artist_h + actions_h + 36.0 + if is_loading_lyrics { 26.0 } else { 0.0 };
     let max_art = if centered { 340.0 } else { 292.0 };
-    let max_art_by_w = (bounds.width() - ray_margin * 2.0).max(140.0);
+    let max_art_by_w = (bounds.width() - wave_margin * 2.0).max(140.0);
     let art_sz = max_art_by_w
         .min(bounds.height() - extra_h)
         .clamp(150.0, max_art);
 
-    let block_w = text_w.max(art_sz + ray_margin * 2.0);
+    let block_w = text_w.max(art_sz + wave_margin * 2.0);
     let block_h = art_sz + extra_h;
     let start_y = (bounds.center().y - block_h * 0.5).max(bounds.min.y + 4.0);
     let start_x = bounds.center().x - block_w * 0.5;
@@ -508,29 +412,29 @@ fn paint_artwork_column(
     ui.in_rect("lyrics_art_col", col_rect, |ui| {
         ui.spacing = 10.0;
 
-        // 1. Cover artwork surrounded by a 360-degree live radial FFT frequency spectrum!
-        let art_stage_h = art_sz + ray_margin * 2.0;
+        // 1. Cover artwork surrounded by a continuous unbroken 360-degree liquid frequency wave!
+        let art_stage_h = art_sz + wave_margin * 2.0;
         let art_row = ui.allocate(vec2(block_w, art_stage_h));
         let art_x = if centered {
             col_rect.center().x - art_sz * 0.5
         } else {
-            col_rect.min.x + ray_margin
+            col_rect.min.x + wave_margin
         };
         let art_rect = Rect::from_min_size(
-            vec2(art_x, art_row.min.y + ray_margin),
+            vec2(art_x, art_row.min.y + wave_margin),
             Vec2::splat(art_sz),
         );
         let art_corner = 20.0;
 
-        // Paint the living radial frequency rays hugging the rounded cover border FIRST (behind artwork bevel)
-        paint_cover_perimeter_spectrum(
+        paint_cover_continuous_wave_spectrum(
             ui,
             art_rect,
             art_corner,
             spectrum,
+            wave_phase,
             glow_primary,
             glow_secondary,
-            ray_margin - 4.0,
+            wave_margin - 4.0,
         );
 
         {
@@ -576,7 +480,7 @@ fn paint_artwork_column(
             actions.push(AppAction::OpenTrack(track.clone()));
         }
 
-        // 2. Wrapped Track Title (multi-line, centered or aligned with artwork left edge)
+        // 2. Multi-line wrapped Track Title (never "..." truncated!)
         let title_x = if centered {
             col_rect.center().x - text_w * 0.5
         } else {
@@ -634,7 +538,7 @@ fn paint_artwork_column(
             }
         }
 
-        // 4. Compact Like & Repost buttons (smoothly hidden in Zen Hide-UI mode!)
+        // 4. Compact Like & Repost buttons (hidden smoothly in Zen mode!)
         if show_actions {
             let actions_r = ui.allocate(vec2(block_w, 34.0));
             let prev_op = ui.opacity;
@@ -739,13 +643,11 @@ fn rounded_rect_perimeter_point(rect: Rect, r: f32, dist: f32) -> (Vec2, Vec2) {
     let mut s = dist.rem_euclid(total);
     let half_bx = straight_x * 0.5;
 
-    // 1. Bottom-left half (from bottom-center moving left)
     if s <= half_bx {
         return (vec2(rect.center().x - s, rect.max.y), vec2(0.0, 1.0));
     }
     s -= half_bx;
 
-    // 2. Bottom-left corner arc (angle pi/2 -> pi)
     if s <= arc_len && r > 0.0 {
         let a = std::f32::consts::FRAC_PI_2 + (s / arc_len) * std::f32::consts::FRAC_PI_2;
         let c = vec2(rect.min.x + r, rect.max.y - r);
@@ -754,13 +656,11 @@ fn rounded_rect_perimeter_point(rect: Rect, r: f32, dist: f32) -> (Vec2, Vec2) {
     }
     s -= arc_len;
 
-    // 3. Left edge moving upward
     if s <= straight_y {
         return (vec2(rect.min.x, rect.max.y - r - s), vec2(-1.0, 0.0));
     }
     s -= straight_y;
 
-    // 4. Top-left corner arc (angle pi -> 3pi/2)
     if s <= arc_len && r > 0.0 {
         let a = std::f32::consts::PI + (s / arc_len) * std::f32::consts::FRAC_PI_2;
         let c = vec2(rect.min.x + r, rect.min.y + r);
@@ -769,13 +669,11 @@ fn rounded_rect_perimeter_point(rect: Rect, r: f32, dist: f32) -> (Vec2, Vec2) {
     }
     s -= arc_len;
 
-    // 5. Top edge moving right
     if s <= straight_x {
         return (vec2(rect.min.x + r + s, rect.min.y), vec2(0.0, -1.0));
     }
     s -= straight_x;
 
-    // 6. Top-right corner arc (angle 3pi/2 -> 2pi)
     if s <= arc_len && r > 0.0 {
         let a = 1.5 * std::f32::consts::PI + (s / arc_len) * std::f32::consts::FRAC_PI_2;
         let c = vec2(rect.max.x - r, rect.min.y + r);
@@ -784,13 +682,11 @@ fn rounded_rect_perimeter_point(rect: Rect, r: f32, dist: f32) -> (Vec2, Vec2) {
     }
     s -= arc_len;
 
-    // 7. Right edge moving downward
     if s <= straight_y {
         return (vec2(rect.max.x, rect.min.y + r + s), vec2(1.0, 0.0));
     }
     s -= straight_y;
 
-    // 8. Bottom-right corner arc (angle 0 -> pi/2)
     if s <= arc_len && r > 0.0 {
         let a = (s / arc_len) * std::f32::consts::FRAC_PI_2;
         let c = vec2(rect.max.x - r, rect.max.y - r);
@@ -799,24 +695,54 @@ fn rounded_rect_perimeter_point(rect: Rect, r: f32, dist: f32) -> (Vec2, Vec2) {
     }
     s -= arc_len;
 
-    // 9. Bottom-right half back to bottom-center
     (
         vec2((rect.max.x - r - s).max(rect.center().x), rect.max.y),
         vec2(0.0, 1.0),
     )
 }
 
-/// Paints a symmetric 56-ray live FFT frequency spectrum radiating smoothly outward around
-/// all 4 rounded edges & corners of `art_rect`. Low bass anchors the bottom edge, mids ripple
-/// along the left & right edges, and crisp highs crown the top edge.
-fn paint_cover_perimeter_spectrum(
+/// Catmull-Rom cubic interpolation across `samples` at continuous position `pos`.
+fn sample_catmull_rom(samples: &[f32], pos: f32) -> f32 {
+    let n = samples.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let clamped = pos.clamp(0.0, (n - 1) as f32);
+    let i1 = clamped.floor() as usize;
+    let t = clamped - i1 as f32;
+    let i0 = i1.saturating_sub(1);
+    let i2 = (i1 + 1).min(n - 1);
+    let i3 = (i1 + 2).min(n - 1);
+
+    let p0 = samples[i0];
+    let p1 = samples[i1];
+    let p2 = samples[i2];
+    let p3 = samples[i3];
+
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let v = 0.5
+        * ((2.0 * p1)
+            + (-p0 + p2) * t
+            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+    v.clamp(0.0, 1.0)
+}
+
+/// Paints a continuous, unbroken, silky 360-degree liquid FFT frequency wave flowing seamlessly
+/// around all four rounded edges & corners of `art_rect` (ZERO discrete sticks!).
+/// Combines a glowing outer aura ribbon, a primary luminous crest wave, and an intertwined
+/// harmonic echo wave for rich depth.
+#[allow(clippy::too_many_arguments)]
+fn paint_cover_continuous_wave_spectrum(
     ui: &mut Ui,
     art_rect: Rect,
     corner_radius: f32,
     spectrum: &[f32; SPECTRUM_BANDS],
+    wave_phase: f32,
     accent_a: Color,
     accent_b: Color,
-    max_ray_len: f32,
+    max_wave_amp: f32,
 ) {
     let w = art_rect.width().max(2.0);
     let h = art_rect.height().max(2.0);
@@ -826,65 +752,118 @@ fn paint_cover_perimeter_spectrum(
         return;
     }
 
-    // 3-tap spatial smoothing so neighboring rays flow organically around the border
-    let mut wave = [0.0_f32; SPECTRUM_BANDS];
+    // Two-pass gentle spatial smoothing across FFT bands for organic liquid peaks
+    let mut smooth_a = [0.0_f32; SPECTRUM_BANDS];
+    let mut smooth_b = [0.0_f32; SPECTRUM_BANDS];
     for i in 0..SPECTRUM_BANDS {
-        let prev = if i > 0 { spectrum[i - 1] } else { spectrum[i] };
-        let next = if i + 1 < SPECTRUM_BANDS {
-            spectrum[i + 1]
-        } else {
-            spectrum[i]
-        };
-        wave[i] = (prev * 0.18 + spectrum[i] * 0.64 + next * 0.18).clamp(0.0, 1.0);
+        let p = spectrum[i.saturating_sub(1)];
+        let c = spectrum[i];
+        let nx = spectrum[(i + 1).min(SPECTRUM_BANDS - 1)];
+        smooth_a[i] = (p * 0.24 + c * 0.52 + nx * 0.24).clamp(0.0, 1.0);
+    }
+    for i in 0..SPECTRUM_BANDS {
+        let p = smooth_a[i.saturating_sub(1)];
+        let c = smooth_a[i];
+        let nx = smooth_a[(i + 1).min(SPECTRUM_BANDS - 1)];
+        smooth_b[i] = (p * 0.22 + c * 0.56 + nx * 0.22).clamp(0.0, 1.0);
     }
 
-    let ray_count = SPECTRUM_BANDS * 2; // 56 symmetric rays wrapping full 360° perimeter
-    let half = SPECTRUM_BANDS;
-    let step = total_perim / ray_count as f32;
-    let ray_w = (step * 0.34).clamp(2.6, 5.2);
-    let base_gap = 6.0_f32;
+    const SAMPLES: usize = 192;
+    let mut primary_pts = [Vec2::ZERO; SAMPLES];
+    let mut echo_pts = [Vec2::ZERO; SAMPLES];
+    let mut sample_vals = [0.0_f32; SAMPLES];
+    let mut sample_t = [0.0_f32; SAMPLES];
 
-    let col_bass = accent_a.lerp(SC_ORANGE, 0.45);
+    let max_amp = max_wave_amp.max(12.0);
+    let base_gap = 6.5_f32;
+    let active_energy: f32 =
+        smooth_b.iter().copied().sum::<f32>() / SPECTRUM_BANDS as f32;
+
+    for k in 0..SAMPLES {
+        let u = k as f32 / SAMPLES as f32; // 0..1 clockwise from bottom-center
+        let sym = if u <= 0.5 { u * 2.0 } else { (1.0 - u) * 2.0 }; // 0 (bottom) -> 1 (top)
+        let band_pos = sym * (SPECTRUM_BANDS - 1) as f32;
+
+        let raw_amp = sample_catmull_rom(&smooth_b, band_pos);
+        // Gentle traveling harmonic ripple when audio is active so held notes flow like liquid silk
+        let ripple = if active_energy > 0.015 {
+            let w1 = (u * std::f32::consts::TAU * 6.0 - wave_phase * 2.6).sin() * 0.045;
+            let w2 = (u * std::f32::consts::TAU * 10.0 + wave_phase * 1.9).cos() * 0.025;
+            (w1 + w2) * (0.35 + raw_amp * 0.65)
+        } else {
+            0.0
+        };
+        let amp = (raw_amp + ripple).clamp(0.0, 1.0);
+
+        // Secondary intertwined echo wave shifted slightly in frequency & phase
+        let echo_pos = ((sym + 0.08).min(1.0)) * (SPECTRUM_BANDS - 1) as f32;
+        let echo_raw = sample_catmull_rom(&smooth_b, echo_pos);
+        let echo_ripple = if active_energy > 0.015 {
+            (u * std::f32::consts::TAU * 8.0 + wave_phase * 2.2).sin() * 0.04 * (0.3 + echo_raw)
+        } else {
+            0.0
+        };
+        let echo_amp = (echo_raw * 0.62 + echo_ripple).clamp(0.0, 1.0);
+
+        let (pt, normal) = rounded_rect_perimeter_point(art_rect, r, u * total_perim);
+        primary_pts[k] = pt + normal * (base_gap + amp * max_amp);
+        echo_pts[k] = pt + normal * (base_gap * 0.72 + echo_amp * max_amp * 0.82);
+        sample_vals[k] = amp;
+        sample_t[k] = sym;
+    }
+
+    let col_bass = accent_a.lerp(SC_ORANGE, 0.44);
     let col_high = accent_b.lerp(rgba8(255, 186, 136, 255), 0.48);
 
     let op = ui.opacity;
     let mut p = ui.painter();
 
-    for i in 0..ray_count {
-        // Mirror bands symmetrically around the vertical axis:
-        // bottom-center = bass (band 0), left & right sides = mids, top-center = treble (band 27)
-        let band_idx = if i < half {
-            i
-        } else {
-            (ray_count - 1 - i).min(half - 1)
-        };
-        let val = wave[band_idx];
-        let band_t = band_idx as f32 / (half - 1).max(1) as f32;
-
-        let dist = (i as f32 + 0.5) * step;
-        let (pt, normal) = rounded_rect_perimeter_point(art_rect, r, dist);
-        let len = (3.0 + val * max_ray_len.max(12.0)).max(3.0);
-        let from = pt + normal * base_gap;
-        let to = pt + normal * (base_gap + len);
-
-        let base_col = col_bass.lerp(col_high, band_t);
-        let lit_col = base_col.lerp(Color::WHITE, (val * 0.48).clamp(0.0, 0.48));
-
-        // Soft outer luminous halo on active frequency spikes
-        if val > 0.22 {
-            p.line(
-                from,
-                to + normal * 2.0,
-                ray_w * 2.4,
-                base_col.alpha((val - 0.16) * 0.24 * op),
-            );
-        }
-
+    // Pass 1: Wide soft luminous aura ribbon behind the primary continuous wave
+    for k in 0..SAMPLES {
+        let next = (k + 1) % SAMPLES;
+        let v = (sample_vals[k] + sample_vals[next]) * 0.5;
+        let t = (sample_t[k] + sample_t[next]) * 0.5;
+        let c = col_bass.lerp(col_high, t);
         p.line(
-            from,
-            to,
-            ray_w,
-            lit_col.alpha((0.28 + val * 0.72) * op),
+            primary_pts[k],
+            primary_pts[next],
+            14.0 + v * 6.0,
+            c.alpha((0.06 + v * 0.16) * op),
+        );
+    }
+
+    // Pass 2: Intertwined secondary harmonic echo wave (continuous closed loop)
+    for k in 0..SAMPLES {
+        let next = (k + 1) % SAMPLES;
+        let v = (sample_vals[k] + sample_vals[next]) * 0.5;
+        let t = (sample_t[k] + sample_t[next]) * 0.5;
+        let c = col_high.lerp(col_bass, t);
+        p.line(
+            echo_pts[k],
+            echo_pts[next],
+            2.2,
+            c.alpha((0.18 + v * 0.36) * op),
+        );
+    }
+
+    // Pass 3: Mid silk ribbon + crisp luminous primary wave crest (100% continuous unbroken line!)
+    for k in 0..SAMPLES {
+        let next = (k + 1) % SAMPLES;
+        let v = (sample_vals[k] + sample_vals[next]) * 0.5;
+        let t = (sample_t[k] + sample_t[next]) * 0.5;
+        let base_c = col_bass.lerp(col_high, t);
+        let crest_c = base_c.lerp(Color::WHITE, (v * 0.55).clamp(0.0, 0.55));
+        p.line(
+            primary_pts[k],
+            primary_pts[next],
+            5.4,
+            base_c.alpha((0.20 + v * 0.38) * op),
+        );
+        p.line(
+            primary_pts[k],
+            primary_pts[next],
+            2.4,
+            crest_c.alpha((0.46 + v * 0.54) * op),
         );
     }
 }
@@ -896,6 +875,7 @@ fn paint_compact_header(
     track: &Track,
     active_palette: Option<[Color; 3]>,
     spectrum: &[f32; SPECTRUM_BANDS],
+    wave_phase: f32,
     is_liked: bool,
     chrome_visibility: f32,
     pal: &SoundCloudPalette,
@@ -912,7 +892,9 @@ fn paint_compact_header(
             ui.spacing = 18.0;
             let art_slot = ui.allocate(Vec2::splat(96.0));
             let art_r = Rect::from_center_size(art_slot.center(), Vec2::splat(72.0));
-            paint_cover_perimeter_spectrum(ui, art_r, 12.0, spectrum, glow_a, glow_b, 11.0);
+            paint_cover_continuous_wave_spectrum(
+                ui, art_r, 12.0, spectrum, wave_phase, glow_a, glow_b, 12.0,
+            );
             let art_url = track.artwork_200();
             ui.in_rect("lyrics_compact_art", art_r, |ui| {
                 paint_artwork(ui, images, art_url.as_deref(), Vec2::splat(72.0), 12.0, pal);
@@ -976,13 +958,23 @@ fn paint_lyrics_panel(
     bounds: Rect,
     lyrics: &TrackLyrics,
     position_secs: f64,
+    actual_duration_secs: f64,
     wide: bool,
     view_state: &mut LyricsViewState,
     i18n: I18n,
     actions: &mut Vec<AppAction>,
 ) {
     if lyrics.has_synced() {
-        paint_synced_lyrics_stream(ui, bounds, lyrics, position_secs, wide, view_state, actions);
+        paint_synced_lyrics_stream(
+            ui,
+            bounds,
+            lyrics,
+            position_secs,
+            actual_duration_secs,
+            wide,
+            view_state,
+            actions,
+        );
     } else if lyrics.has_plain() {
         paint_plain_lyrics_stream(ui, bounds, lyrics, i18n);
     }
@@ -997,7 +989,7 @@ fn style_lyric_inactive(wide: bool) -> TextStyle {
 }
 
 struct WrappedRow {
-    words: Vec<(usize, f32, f32)>, // (word_index, x_offset, width)
+    words: Vec<(usize, f32, f32)>,
     row_width: f32,
     height: f32,
 }
@@ -1040,7 +1032,6 @@ fn wrap_lyric_words(
     (rows, total_h)
 }
 
-/// Deterministic pseudo-random pair in `[-1.0, 1.0]` for organic word-scatter motion.
 fn word_scatter_seed(line_idx: usize, word_idx: usize) -> (f32, f32) {
     let mut h = (line_idx as u64)
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -1059,19 +1050,24 @@ fn smoothstep01(x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_synced_lyrics_stream(
     ui: &mut Ui,
     bounds: Rect,
     lyrics: &TrackLyrics,
     position_secs: f64,
+    actual_duration_secs: f64,
     wide: bool,
     view_state: &mut LyricsViewState,
     actions: &mut Vec<AppAction>,
 ) {
-    // Natural vocal lead (+0.07s) for automatic WASAPI output latency alignment
-    let aligned_pos = position_secs + 0.07;
+    // Automatic duration-ratio speed synchronization:
+    // Compares actual playing track duration against canonical studio duration from LRCLIB
+    // so slowed, sped-up, and nightcore uploads automatically stay locked to the beat!
+    let aligned_lyric_pos =
+        lyrics.playback_to_lyric_time(position_secs + 0.07, actual_duration_secs);
     let max_text_w = (bounds.width() - 48.0).max(220.0);
-    let active_idx = lyrics.active_line_index(aligned_pos);
+    let active_idx = lyrics.active_line_index(aligned_lyric_pos);
 
     let active_style = style_lyric_active(wide);
     let inactive_style = style_lyric_inactive(wide);
@@ -1105,7 +1101,6 @@ fn paint_synced_lyrics_stream(
     let total_content_h = cursor_y + pad_bottom;
     let max_scroll = (total_content_h - bounds.height()).max(0.0);
 
-    // Mouse wheel manual browsing pauses auto-follow & gently pulls scattered past words back together
     let pointer_in_bounds = ui
         .ctx
         .input
@@ -1163,7 +1158,8 @@ fn paint_synced_lyrics_stream(
             ui.ctx.set_cursor_pointer();
         }
         if resp.clicked {
-            actions.push(AppAction::Seek(line.time_secs.max(0.0)));
+            let seek_secs = lyrics.lyric_to_playback_time(line.time_secs, actual_duration_secs);
+            actions.push(AppAction::Seek(seek_secs));
             view_state.manual_scroll_until = 0.0;
         }
 
@@ -1173,7 +1169,6 @@ fn paint_synced_lyrics_stream(
             .ctx
             .animate_bool(Id::new(("lyric_line_hov", i)), resp.hovered, Tuning::SNAP);
 
-        // Soft vertical edge fade near top & bottom of lyrics viewport
         let line_center_y = screen_y + m.height * 0.5;
         let top_fade = ((line_center_y - bounds.min.y) / fade_h).clamp(0.0, 1.0);
         let bot_fade = ((bounds.max.y - line_center_y) / fade_h).clamp(0.0, 1.0);
@@ -1197,13 +1192,11 @@ fn paint_synced_lyrics_stream(
                 base_x,
                 screen_y,
                 &active_style,
-                aligned_pos,
+                aligned_lyric_pos,
                 edge_fade * ui.opacity,
             );
         } else if is_past {
-            // Finished sung lines smoothly scatter apart & vaporize into soft glowing mist,
-            // pulling gracefully back together if hovered or manually scrolled!
-            let elapsed_done = (aligned_pos - line.end_secs).max(0.0) as f32;
+            let elapsed_done = (aligned_lyric_pos - line.end_secs).max(0.0) as f32;
             let raw_scatter = smoothstep01((elapsed_done + 0.15) / 1.55);
             let calm_factor = if browsing_manually { 0.18 } else { 1.0 };
             let scatter = raw_scatter * calm_factor * (1.0 - hov_t * 0.92);
@@ -1222,7 +1215,6 @@ fn paint_synced_lyrics_stream(
                 edge_fade * ui.opacity,
             );
         } else {
-            // Upcoming lines: calm atmospheric depth fade
             let dist = match active_idx {
                 Some(a) => i.saturating_sub(a),
                 None => i + 1,
@@ -1244,8 +1236,6 @@ fn paint_synced_lyrics_stream(
     }
 }
 
-/// Paints the currently playing lyric line with ultra-smooth whole-word blooming light
-/// (no choppy letter splitting — every word glides smoothly into bright luminous focus).
 #[allow(clippy::too_many_arguments)]
 fn paint_active_line_smooth_words(
     ui: &mut Ui,
@@ -1262,13 +1252,11 @@ fn paint_active_line_smooth_words(
     for row in rows {
         for &(w_idx, x_off, word_w) in &row.words {
             let word = &line.words[w_idx];
-            // Generous silky bloom window so every word glides smoothly from dim -> full bright white
             let dur = (word.end_secs - word.start_secs).max(0.24);
             let pre_lead = 0.14_f64;
             let raw_t = ((pos_secs - (word.start_secs - pre_lead)) / (dur + pre_lead)) as f32;
             let bloom = smoothstep01(raw_t);
 
-            // Soft active peak curve (peaks right as this word is being sung, settles gently after)
             let is_singing_pulse = if raw_t > 0.0 && raw_t < 1.35 {
                 ((raw_t / 1.35).clamp(0.0, 1.0) * std::f32::consts::PI).sin()
             } else {
@@ -1304,8 +1292,6 @@ fn paint_active_line_smooth_words(
     }
 }
 
-/// Smoothly disperses already-sung words outward & upward like weightless embers/mist
-/// using `rust-glass`'s native GPU per-glyph blur (`text_blurred`), while snapping back cleanly on hover.
 #[allow(clippy::too_many_arguments)]
 fn paint_scattered_past_line(
     ui: &mut Ui,
@@ -1328,7 +1314,6 @@ fn paint_scattered_past_line(
             let (sx, sy) = word_scatter_seed(line_idx, w_idx);
             let word_center_rel = ((x_off + word_w * 0.5) - half_row) / half_row;
 
-            // Fan outward left/right from the row's center + buoyant upward drift
             let drift_x = (word_center_rel * 42.0 + sx * 24.0) * scatter;
             let drift_y = -(8.0 + (sy.abs() * 24.0 + 6.0)) * scatter;
 

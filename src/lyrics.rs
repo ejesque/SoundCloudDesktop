@@ -45,6 +45,9 @@ pub struct TrackLyrics {
     pub synced: Vec<LyricLine>,
     pub plain: Vec<String>,
     pub instrumental: bool,
+    /// Original studio track duration reported by LRCLIB (used for automatic tempo-ratio sync
+    /// on slowed, sped-up, pitched, or nightcore uploads without relying on title keywords).
+    pub original_duration_secs: Option<f64>,
     #[allow(dead_code)]
     pub matched_title: String,
     #[allow(dead_code)]
@@ -60,14 +63,53 @@ impl TrackLyrics {
         !self.plain.is_empty()
     }
 
-    /// Returns the active synchronized line index at `pos_secs` (or `None` before the first line).
-    pub fn active_line_index(&self, pos_secs: f64) -> Option<usize> {
+    /// Computes automatic tempo scale (`actual_duration / original_duration`) by comparing the
+    /// actual playing track's length against the canonical studio recording's duration.
+    /// - Returns `1.0` when durations are close (normal speed) or out of realistic tempo bounds.
+    /// - Returns e.g. `1.20` for a 20% slowed track, or `0.80` for a 25% sped-up track.
+    pub fn tempo_time_scale(&self, actual_track_duration_secs: f64) -> f64 {
+        let Some(orig) = self.original_duration_secs else {
+            return 1.0;
+        };
+        if !orig.is_finite()
+            || !actual_track_duration_secs.is_finite()
+            || orig < 20.0
+            || actual_track_duration_secs < 20.0
+        {
+            return 1.0;
+        }
+        let diff = (actual_track_duration_secs - orig).abs();
+        let ratio = actual_track_duration_secs / orig;
+        if diff <= 3.5 || (ratio - 1.0).abs() <= 0.03 {
+            return 1.0;
+        }
+        if (0.58..=1.72).contains(&ratio) {
+            ratio
+        } else {
+            1.0
+        }
+    }
+
+    /// Maps actual audio playback position (seconds) into original LRC lyric timeline seconds.
+    pub fn playback_to_lyric_time(&self, pos_secs: f64, actual_track_duration_secs: f64) -> f64 {
+        let scale = self.tempo_time_scale(actual_track_duration_secs);
+        (pos_secs / scale).max(0.0)
+    }
+
+    /// Maps an LRC lyric timestamp (seconds) into the actual audio playback timeline for seeking.
+    pub fn lyric_to_playback_time(&self, lyric_secs: f64, actual_track_duration_secs: f64) -> f64 {
+        let scale = self.tempo_time_scale(actual_track_duration_secs);
+        (lyric_secs * scale).max(0.0)
+    }
+
+    /// Returns the active synchronized line index at `lyric_pos_secs` (or `None` before the first line).
+    pub fn active_line_index(&self, lyric_pos_secs: f64) -> Option<usize> {
         if self.synced.is_empty() {
             return None;
         }
         let idx = self
             .synced
-            .partition_point(|line| line.time_secs <= pos_secs + 0.06);
+            .partition_point(|line| line.time_secs <= lyric_pos_secs + 0.06);
         if idx == 0 { None } else { Some(idx - 1) }
     }
 }
@@ -469,8 +511,22 @@ fn clean_track_title(raw: &str) -> String {
         }
     }
 
-    // Strip trailing "feat. ..." / "prod. ..."
-    for marker in [" feat.", " ft.", " prod.", " prod "] {
+    // Strip trailing unparenthesized SoundCloud uploader tags so LRCLIB matches the canonical song
+    for marker in [
+        " feat.",
+        " ft.",
+        " prod.",
+        " prod ",
+        " slowed",
+        " sped up",
+        " speed up",
+        " nightcore",
+        " + reverb",
+        " & reverb",
+        " reverb",
+        " bass boosted",
+        " pitched",
+    ] {
         let lower = out.to_lowercase();
         if let Some(pos) = lower.find(marker) {
             if pos >= 2 {
@@ -539,6 +595,7 @@ fn record_to_lyrics(rec: LrcLibRecord, track_duration_secs: f64) -> Option<Track
         synced,
         plain,
         instrumental: rec.instrumental,
+        original_duration_secs: rec.duration.filter(|d| d.is_finite() && *d >= 10.0),
         matched_title: rec.track_name,
         matched_artist: rec.artist_name,
     })
@@ -570,7 +627,7 @@ fn score_candidate(rec: &LrcLibRecord, artist: &str, title: &str, duration_secs:
     let rt = rec.track_name.to_lowercase();
     let qt = title.to_lowercase();
     if rt == qt {
-        score += 45.0;
+        score += 48.0;
     } else if rt.contains(&qt) || qt.contains(&rt) {
         score += 24.0;
     }
@@ -579,7 +636,7 @@ fn score_candidate(rec: &LrcLibRecord, artist: &str, title: &str, duration_secs:
         let ra = rec.artist_name.to_lowercase();
         let qa = artist.to_lowercase();
         if ra == qa {
-            score += 35.0;
+            score += 38.0;
         } else if ra.contains(&qa) || qa.contains(&ra) {
             score += 18.0;
         } else {
@@ -588,16 +645,20 @@ fn score_candidate(rec: &LrcLibRecord, artist: &str, title: &str, duration_secs:
     }
 
     if let Some(d) = rec.duration {
-        if duration_secs > 10.0 {
+        if duration_secs > 15.0 && d > 15.0 {
             let diff = (d - duration_secs).abs();
-            if diff <= 3.0 {
-                score += 28.0;
-            } else if diff <= 8.0 {
-                score += 16.0;
-            } else if diff <= 18.0 {
-                score += 4.0;
+            let ratio = duration_secs / d;
+            if diff <= 3.5 {
+                score += 34.0;
+            } else if diff <= 9.0 {
+                score += 18.0;
+            } else if (0.58..=1.72).contains(&ratio) {
+                // Valid slowed/sped-up duration ratio relative to original studio recording:
+                // prefer closer durations when tied, without penalizing authentic tempo edits!
+                let dist_from_one = (ratio - 1.0).abs();
+                score += (10.0 - dist_from_one * 10.0).max(2.0);
             } else {
-                score -= (diff * 0.6).min(45.0);
+                score -= 38.0;
             }
         }
     }
@@ -754,6 +815,7 @@ mod tests {
             synced: lines,
             plain: Vec::new(),
             instrumental: false,
+            original_duration_secs: Some(60.0),
             matched_title: "T".into(),
             matched_artist: "A".into(),
         };
@@ -761,5 +823,33 @@ mod tests {
         assert_eq!(tl.active_line_index(5.0), Some(0));
         assert_eq!(tl.active_line_index(12.2), Some(1));
         assert_eq!(tl.active_line_index(25.0), Some(2));
+    }
+
+    #[test]
+    fn duration_ratio_auto_scales_slowed_and_sped_up_lyrics_without_title_keywords() {
+        let tl = TrackLyrics {
+            synced: parse_lrc("[00:50.00]Chorus drop", 180.0),
+            plain: Vec::new(),
+            instrumental: false,
+            original_duration_secs: Some(180.0),
+            matched_title: "Song".into(),
+            matched_artist: "Artist".into(),
+        };
+        // Normal speed (within ±3.5s): exact 1.0x
+        assert!((tl.tempo_time_scale(182.0) - 1.0).abs() < 1e-6);
+
+        // Slowed version (216s vs 180s original = 1.20x): chorus at 50s original lands at 60s actual
+        assert!((tl.tempo_time_scale(216.0) - 1.2).abs() < 1e-6);
+        assert!((tl.playback_to_lyric_time(60.0, 216.0) - 50.0).abs() < 1e-4);
+        assert!((tl.lyric_to_playback_time(50.0, 216.0) - 60.0).abs() < 1e-4);
+
+        // Sped-up version (144s vs 180s original = 0.80x): chorus at 50s original lands at 40s actual
+        assert!((tl.tempo_time_scale(144.0) - 0.8).abs() < 1e-6);
+        assert!((tl.playback_to_lyric_time(40.0, 144.0) - 50.0).abs() < 1e-4);
+        assert!((tl.lyric_to_playback_time(50.0, 144.0) - 40.0).abs() < 1e-4);
+
+        // Extreme mismatch (e.g., 30s snippet or 1-hour loop): safely stays 1.0x
+        assert!((tl.tempo_time_scale(30.0) - 1.0).abs() < 1e-6);
+        assert!((tl.tempo_time_scale(3600.0) - 1.0).abs() < 1e-6);
     }
 }

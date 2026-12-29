@@ -202,6 +202,7 @@ pub struct SoundCloudApp {
     lyrics_hide_ui: bool,
     lyrics_spring: Spring,
     lyrics_chrome_spring: Spring,
+    player_bar_reveal_spring: Spring,
     lyrics_cache: HashMap<u64, LyricsLoadState>,
     lyrics_view_state: LyricsViewState,
 
@@ -328,6 +329,7 @@ impl SoundCloudApp {
             lyrics_hide_ui: false,
             lyrics_spring: Spring::new(0.0),
             lyrics_chrome_spring: Spring::new(1.0),
+            player_bar_reveal_spring: Spring::new(1.0),
             lyrics_cache: HashMap::new(),
             lyrics_view_state: LyricsViewState::default(),
             queue: Vec::new(),
@@ -2979,11 +2981,32 @@ impl rust_glass::App for SoundCloudApp {
         // 5. Main Scrollable Content Region with smooth view cross-fade + 12px slide-up transition!
         //    (Sub-tab switches in Profile & Library keep the full page stationary and only fade inner body.)
         let lyrics_target = if self.lyrics_open { 1.0 } else { 0.0 };
-        let chrome_target = if self.lyrics_open && self.lyrics_hide_ui {
-            0.0
+        let zen_active = self.lyrics_open && self.lyrics_hide_ui;
+        let chrome_target = if zen_active { 0.0 } else { 1.0 };
+
+        // In Zen Hide-UI mode, slide the bottom player bar smoothly UP from the bottom edge
+        // whenever the user moves the pointer near the bottom (or opens the queue drawer / holds slider)!
+        let cur_bar_vis = self.player_bar_reveal_spring.value;
+        let bottom_hot_h = if cur_bar_vis > 0.35 {
+            PLAYER_BAR_HEIGHT + PLAYER_BAR_BOTTOM_MARGIN + 34.0
         } else {
-            1.0
+            64.0
         };
+        let pointer_at_bottom = ctx
+            .input
+            .pointer
+            .map(|pos| pos.y >= ctx.screen.max.y - bottom_hot_h)
+            .unwrap_or(false);
+        let player_bar_target = if !zen_active
+            || pointer_at_bottom
+            || self.queue_drawer_open
+            || (cur_bar_vis > 0.35 && ctx.input.down)
+        {
+            1.0
+        } else {
+            0.0
+        };
+
         if self.config.smooth_animations {
             if self
                 .lyrics_spring
@@ -2998,12 +3021,21 @@ impl rust_glass::App for SoundCloudApp {
             ) {
                 ctx.request_repaint();
             }
+            if self.player_bar_reveal_spring.step(
+                player_bar_target,
+                ctx.tuning(Tuning::new(0.30, 0.90)),
+                ctx.dt,
+            ) {
+                ctx.request_repaint();
+            }
         } else {
             self.lyrics_spring = Spring::new(lyrics_target);
             self.lyrics_chrome_spring = Spring::new(chrome_target);
+            self.player_bar_reveal_spring = Spring::new(player_bar_target);
         }
         let lyrics_presence = self.lyrics_spring.value.clamp(0.0, 1.0);
         let chrome_visibility = self.lyrics_chrome_spring.value.clamp(0.0, 1.0);
+        let player_bar_visibility = self.player_bar_reveal_spring.value.clamp(0.0, 1.0);
 
         if self.route_spring.step(1.0, ctx.tuning(Tuning::new(0.24, 0.92)), ctx.dt) {
             ctx.request_repaint();
@@ -3406,11 +3438,12 @@ impl rust_glass::App for SoundCloudApp {
             show_lyrics_overlay(
                 ctx,
                 lyrics_presence,
-                self.lyrics_hide_ui,
                 chrome_visibility,
+                player_bar_visibility,
                 cur_track_clone.as_ref(),
                 cur_lyrics,
                 snap.position_secs,
+                snap.duration_secs,
                 is_playing,
                 snap.bass_level,
                 snap.beat_pulse,
@@ -3428,7 +3461,7 @@ impl rust_glass::App for SoundCloudApp {
             );
         }
 
-        // 6 & 7. Floating Top Header Bar & Bottom Player Bar (hidden cleanly in Zen Hide-UI mode!)
+        // 6. Floating Top Header Bar (hidden cleanly in Zen Hide-UI mode)
         if chrome_visibility > 0.05 {
             show_navbar(
                 ctx,
@@ -3447,27 +3480,30 @@ impl rust_glass::App for SoundCloudApp {
                 &mut any_text_focused,
                 &mut actions,
             );
-
-            show_player_bar(
-                ctx,
-                cur_track_clone.as_ref(),
-                &snap,
-                self.loading_playlist_key.is_some(),
-                cur_liked,
-                self.shuffle,
-                self.repeat,
-                self.config.volume,
-                self.config.muted,
-                self.lyrics_open,
-                self.queue_drawer_open,
-                self.queue.len(),
-                &pal,
-                i18n,
-                &mut self.assets,
-                &mut self.images,
-                &mut actions,
-            );
         }
+
+        // 7. Floating Bottom Player Bar (glides smoothly up from the bottom on hover in Zen mode!)
+        show_player_bar(
+            ctx,
+            cur_track_clone.as_ref(),
+            &snap,
+            self.loading_playlist_key.is_some(),
+            cur_liked,
+            self.shuffle,
+            self.repeat,
+            self.config.volume,
+            self.config.muted,
+            self.lyrics_open,
+            self.lyrics_hide_ui,
+            player_bar_visibility,
+            self.queue_drawer_open,
+            self.queue.len(),
+            &pal,
+            i18n,
+            &mut self.assets,
+            &mut self.images,
+            &mut actions,
+        );
 
         // 8. Smoothly Animated Floating Liquid Glass "Next Up" Queue Drawer (called every frame!)
         show_queue_drawer(

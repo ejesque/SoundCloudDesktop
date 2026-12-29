@@ -64,6 +64,8 @@ pub enum Icon {
     ListMusic,
     Lyrics,
     Minimize2,
+    Fullscreen,
+    FullscreenExit,
     Eye,
     EyeOff,
 
@@ -100,7 +102,7 @@ impl Icon {
     pub const RESTORE: Self = Self::Copy;
     pub const CLOSE: Self = Self::X;
 
-    /// Complete list of all 41 embedded icons.
+    /// Complete list of all 43 embedded icons.
     pub const ALL: &'static [Self] = &[
         Self::Home,
         Self::Rss,
@@ -126,6 +128,8 @@ impl Icon {
         Self::ListMusic,
         Self::Lyrics,
         Self::Minimize2,
+        Self::Fullscreen,
+        Self::FullscreenExit,
         Self::Eye,
         Self::EyeOff,
         Self::Plus,
@@ -172,6 +176,8 @@ impl Icon {
             Self::ListMusic => "list-music",
             Self::Lyrics => "lyrics",
             Self::Minimize2 => "minimize-2",
+            Self::Fullscreen => "fullscreen",
+            Self::FullscreenExit => "fullscreen-exit",
             Self::Eye => "eye",
             Self::EyeOff => "eye-off",
             Self::Plus => "plus",
@@ -217,8 +223,10 @@ impl Icon {
             "volume-1" | "volume-low" => Some(Self::Volume1),
             "volume-x" | "mute" | "muted" => Some(Self::VolumeX),
             "list-music" | "queue" => Some(Self::ListMusic),
-            "lyrics" | "mic" | "maximize-2" | "fullscreen" => Some(Self::Lyrics),
-            "minimize-2" | "exit-fullscreen" => Some(Self::Minimize2),
+            "lyrics" | "mic" | "maximize-2" => Some(Self::Lyrics),
+            "minimize-2" => Some(Self::Minimize2),
+            "fullscreen" => Some(Self::Fullscreen),
+            "fullscreen-exit" | "exit-fullscreen" => Some(Self::FullscreenExit),
             "eye" | "show-ui" => Some(Self::Eye),
             "eye-off" | "hide-ui" => Some(Self::EyeOff),
             "plus" | "add" => Some(Self::Plus),
@@ -267,6 +275,8 @@ impl Icon {
             Self::ListMusic => include_bytes!("../assets/icons/list-music.png"),
             Self::Lyrics => include_bytes!("../assets/icons/lyrics.png"),
             Self::Minimize2 => include_bytes!("../assets/icons/minimize-2.png"),
+            Self::Fullscreen => include_bytes!("../assets/icons/fullscreen.png"),
+            Self::FullscreenExit => include_bytes!("../assets/icons/fullscreen-exit.png"),
             Self::Eye => include_bytes!("../assets/icons/eye.png"),
             Self::EyeOff => include_bytes!("../assets/icons/eye-off.png"),
             Self::Plus => include_bytes!("../assets/icons/plus.png"),
@@ -550,7 +560,7 @@ mod tests {
 
     #[test]
     fn all_icons_are_crisp_64x64_white_rgba_pngs_with_zero_halo() {
-        assert_eq!(Icon::ALL.len(), 41);
+        assert_eq!(Icon::ALL.len(), 43);
         assert_eq!(Icon::LOCK, Icon::Lock);
         assert_eq!(Icon::from_name("lock"), Some(Icon::LOCK));
         for &icon in Icon::ALL {
