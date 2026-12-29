@@ -623,9 +623,9 @@ impl SoundCloudClient {
         .await
     }
 
-    /// Reports a listened track to SoundCloud's official `/me/play-history` endpoint so it appears
-    /// in the user's Listening History / Recently Played across SoundCloud web, mobile, and desktop
-    /// and feeds official personalized recommendations (`More of what you like`, `Made for you`).
+    /// Reports a listened track to SoundCloud's official `playHistoryAdd` endpoint
+    /// (`POST https://api-v2.soundcloud.com/me/play-history`) with the exact schema used by
+    /// `soundcloud.com` (`{"track_urn":"soundcloud:tracks:<id>"}` plus optional `"context_urn"`).
     pub async fn record_play_history(
         &self,
         track: &Track,
@@ -634,48 +634,44 @@ impl SoundCloudClient {
         if !self.is_authenticated() || track.id == 0 {
             return Ok(());
         }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let payload = build_play_history_payload(track, context_urn, now_ms);
-
-        // Primary official endpoint: POST /me/play-history (falls back to /me/play-history/tracks)
-        if let Err(primary_err) = self.api_post_json_empty("/me/play-history", &payload).await {
-            tracing::debug!(
-                "POST /me/play-history fallback check for track {}: {}",
-                track.id,
-                primary_err
-            );
-            self.api_post_json_empty("/me/play-history/tracks", &payload)
-                .await?;
-        }
-
-        // Also record playlist / album / system-playlist context in Recently Played contexts
-        if let Some(ctx_urn) = context_urn.filter(|s| !s.trim().is_empty()) {
-            #[derive(serde::Serialize)]
-            struct ContextPayload<'a> {
-                context_urn: &'a str,
-                played_at: u64,
+        let payload = build_play_history_payload(track, context_urn);
+        match self.api_post_json_empty("/me/play-history", &payload).await {
+            Ok(status) => {
+                tracing::info!(
+                    "SoundCloud /me/play-history accepted track {} (HTTP {})",
+                    track.id,
+                    status
+                );
+                Ok(())
             }
-            let _ = self
-                .api_post_json_empty(
-                    "/me/play-history/contexts",
-                    &ContextPayload {
-                        context_urn: ctx_urn,
-                        played_at: now_ms,
-                    },
-                )
-                .await;
+            Err(err) if payload.context_urn.is_some() => {
+                tracing::warn!(
+                    "POST /me/play-history with context_urn failed for track {} ({}); retrying track_urn only",
+                    track.id,
+                    err
+                );
+                let track_only = build_play_history_payload(track, None);
+                let status = self
+                    .api_post_json_empty("/me/play-history", &track_only)
+                    .await?;
+                tracing::info!(
+                    "SoundCloud /me/play-history accepted track {} without context (HTTP {})",
+                    track.id,
+                    status
+                );
+                Ok(())
+            }
+            Err(err) => Err(err),
         }
-        Ok(())
     }
 
-    /// Dispatches official SoundCloud web audio playback telemetry (`play`, `pause`, `finish`)
-    /// to `eventlogger.soundcloud.com/v2/events` so stream analytics & play counters match web playback.
+    /// Dispatches official SoundCloud EventGateway audio playback telemetry (`play`, `pause`, `finish`)
+    /// to `POST https://api-v2.soundcloud.com/me` using the exact `soundcloud.com` EventGateway v1.27.47
+    /// envelope so official play counters & stream analytics register desktop listens.
     pub async fn report_playback_event(
         &self,
         track: &Track,
+        user_id: Option<u64>,
         action: &str,
         playhead_ms: u64,
         context_urn: Option<&str>,
@@ -684,23 +680,32 @@ impl SoundCloudClient {
         if track.id == 0 {
             return Ok(());
         }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let cid = self.ensure_client_id().await?;
+        let now = chrono::Utc::now();
+        let now_ms = now.timestamp_millis().max(0) as u64;
+        let sent_at = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let app_ver = self.app_version();
+        let auth_token = self.oauth_token();
         let envelope = build_audio_event_payload(
             track,
+            user_id,
             action,
             playhead_ms,
             context_urn,
             trigger,
-            &cid,
+            self.anonymous_id(),
             &app_ver,
             now_ms,
+            sent_at,
+            (!auth_token.is_empty()).then_some(auth_token),
         );
-        self.post_eventlogger_json(&envelope).await
+        let status = self.post_eventgateway_json(&envelope).await?;
+        tracing::info!(
+            "SoundCloud EventGateway audio({}) accepted for track {} (HTTP {})",
+            action,
+            track.id,
+            status
+        );
+        Ok(())
     }
 
     /// Official SoundCloud Recently Played contexts (`/me/play-history/contexts`) returning
@@ -894,10 +899,9 @@ impl SoundCloudClient {
 
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct PlayHistoryPostPayload {
-    pub track_urn: String,
-    pub played_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_urn: Option<String>,
+    pub track_urn: String,
 }
 
 pub(crate) fn canonical_track_urn(track: &Track) -> String {
@@ -913,78 +917,165 @@ pub(crate) fn canonical_track_urn(track: &Track) -> String {
 pub(crate) fn build_play_history_payload(
     track: &Track,
     context_urn: Option<&str>,
-    played_at_ms: u64,
 ) -> PlayHistoryPostPayload {
     PlayHistoryPostPayload {
-        track_urn: canonical_track_urn(track),
-        played_at: played_at_ms,
         context_urn: context_urn
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        track_urn: canonical_track_urn(track),
     }
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct AudioTelemetryPayload {
+    pub anonymous_id: String,
+    pub client_id: u64,
+    pub ts: u64,
+    pub url: String,
+    pub app_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    pub action: String,
+    pub track: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_owner: Option<String>,
+    pub track_length: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_authorization: Option<String>,
+    pub playhead_position: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_playlist: Option<String>,
+    pub protocol: String,
+    pub player_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    pub quality: &'static str,
+    pub audio_quality_mode: &'static str,
+    pub app_state: &'static str,
+    pub trigger: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monetization_model: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct AudioTelemetryEvent {
     pub event: &'static str,
-    pub version: u32,
-    pub ts: u64,
-    pub action: String,
-    pub track: String,
-    pub track_urn: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub track_authorization: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_urn: Option<String>,
-    pub playhead_position: u64,
-    pub duration: u64,
-    pub trigger: String,
-    pub protocol: &'static str,
-    pub quality: &'static str,
+    pub version: &'static str,
+    pub payload: AudioTelemetryPayload,
 }
 
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct AudioTelemetryEnvelope {
-    pub client_id: String,
-    pub app_version: String,
     pub events: Vec<AudioTelemetryEvent>,
+    pub sent_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_audio_event_payload(
     track: &Track,
+    user_id: Option<u64>,
     action: &str,
     playhead_ms: u64,
     context_urn: Option<&str>,
     trigger: &str,
-    client_id: &str,
+    anonymous_id: &str,
     app_version: &str,
     ts_ms: u64,
+    sent_at: String,
+    auth_token: Option<String>,
 ) -> AudioTelemetryEnvelope {
     let urn = canonical_track_urn(track);
-    let quality = if track.has_hq_transcoding() { "hq" } else { "sq" };
+    let is_hq = track.has_hq_transcoding();
+    let quality = if is_hq { "hq" } else { "sq" };
+    let audio_quality_mode = if is_hq { "high" } else { "standard" };
+    let (protocol, preset) = track
+        .media
+        .as_ref()
+        .and_then(|m| {
+            m.transcodings
+                .iter()
+                .find(|t| !t.snipped)
+                .or_else(|| m.transcodings.first())
+        })
+        .map(|tc| {
+            let proto = if tc.format.protocol.trim().is_empty() {
+                "hls".to_string()
+            } else {
+                tc.format.protocol.clone()
+            };
+            let pr = (!tc.preset.trim().is_empty()).then(|| tc.preset.clone());
+            (proto, pr)
+        })
+        .unwrap_or_else(|| ("hls".to_string(), None));
+
+    let in_playlist = context_urn
+        .map(str::trim)
+        .filter(|s| s.starts_with("soundcloud:playlists:"))
+        .map(str::to_string);
+    let track_owner = track
+        .user
+        .as_ref()
+        .filter(|u| u.id != 0)
+        .map(|u| format!("soundcloud:users:{}", u.id));
+    let user = user_id
+        .filter(|&id| id != 0)
+        .map(|id| format!("soundcloud:users:{}", id));
+    let page_url = track
+        .permalink_url
+        .as_deref()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or("https://soundcloud.com/")
+        .to_string();
+    let track_authorization = if action == "play" {
+        track.track_authorization.clone()
+    } else {
+        None
+    };
+    let pause_reason = if action == "pause" && trigger == "manual" {
+        Some("user")
+    } else {
+        None
+    };
+
     AudioTelemetryEnvelope {
-        client_id: client_id.to_string(),
-        app_version: app_version.to_string(),
         events: vec![AudioTelemetryEvent {
             event: "audio",
-            version: 2,
-            ts: ts_ms,
-            action: action.to_string(),
-            track: urn.clone(),
-            track_urn: urn,
-            track_authorization: track.track_authorization.clone(),
-            context_urn: context_urn
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            playhead_position: playhead_ms,
-            duration: track.effective_duration_ms(),
-            trigger: trigger.to_string(),
-            protocol: "hls",
-            quality,
+            version: "v1.27.47",
+            payload: AudioTelemetryPayload {
+                anonymous_id: anonymous_id.to_string(),
+                client_id: super::SC_WEB_CLIENT_APPLICATION_ID,
+                ts: ts_ms,
+                url: page_url,
+                app_version: app_version.to_string(),
+                user,
+                action: action.to_string(),
+                track: urn,
+                track_owner,
+                track_length: track.effective_duration_ms(),
+                track_authorization,
+                playhead_position: playhead_ms,
+                in_playlist,
+                protocol,
+                player_type: "html5",
+                preset,
+                quality,
+                audio_quality_mode,
+                app_state: "foreground",
+                trigger: trigger.to_string(),
+                pause_reason,
+                policy: track.policy.clone(),
+                monetization_model: track.monetization_model.clone(),
+            },
         }],
+        sent_at,
+        auth_token,
     }
 }
 
@@ -1175,36 +1266,73 @@ mod tests {
         let track = Track {
             id: 987654321,
             duration: 185_000,
+            permalink_url: Some("https://soundcloud.com/artist/song".to_string()),
+            policy: Some("ALLOW".to_string()),
+            monetization_model: Some("NOT_APPLICABLE".to_string()),
             track_authorization: Some("auth_token_123".to_string()),
+            user: Some(User {
+                id: 777,
+                username: "artist".to_string(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
 
-        let ph = build_play_history_payload(&track, Some("soundcloud:playlists:555"), 1_735_000_000_000);
+        let ph = build_play_history_payload(&track, Some("soundcloud:playlists:555"));
         let ph_json = serde_json::to_value(&ph).unwrap();
         assert_eq!(ph_json["track_urn"], "soundcloud:tracks:987654321");
         assert_eq!(ph_json["context_urn"], "soundcloud:playlists:555");
-        assert_eq!(ph_json["played_at"], 1_735_000_000_000u64);
+        assert!(ph_json.get("played_at").is_none());
 
-        let ph_no_ctx = build_play_history_payload(&track, None, 1_735_000_000_000);
+        let ph_no_ctx = build_play_history_payload(&track, None);
         let ph_no_ctx_json = serde_json::to_value(&ph_no_ctx).unwrap();
+        assert_eq!(ph_no_ctx_json["track_urn"], "soundcloud:tracks:987654321");
         assert!(ph_no_ctx_json.get("context_urn").is_none());
+        assert!(ph_no_ctx_json.get("played_at").is_none());
 
         let ev = build_audio_event_payload(
             &track,
+            Some(4242),
             "play",
-            3200,
+            1200,
             Some("soundcloud:playlists:555"),
             "manual",
-            "cid_test",
-            "1735000000",
+            "111111-222222-333333-444444",
+            "1736000000",
             1_735_000_000_000,
+            "2026-12-29T15:38:00.000Z".to_string(),
+            Some("oauth_tok".to_string()),
         );
         let ev_json = serde_json::to_value(&ev).unwrap();
-        assert_eq!(ev_json["client_id"], "cid_test");
+        assert_eq!(ev_json["sent_at"], "2026-12-29T15:38:00.000Z");
+        assert_eq!(ev_json["auth_token"], "oauth_tok");
         assert_eq!(ev_json["events"][0]["event"], "audio");
-        assert_eq!(ev_json["events"][0]["action"], "play");
-        assert_eq!(ev_json["events"][0]["track_urn"], "soundcloud:tracks:987654321");
-        assert_eq!(ev_json["events"][0]["playhead_position"], 3200);
-        assert_eq!(ev_json["events"][0]["duration"], 185_000);
+        assert_eq!(ev_json["events"][0]["version"], "v1.27.47");
+        assert_eq!(ev_json["events"][0]["payload"]["client_id"], 46941);
+        assert_eq!(ev_json["events"][0]["payload"]["action"], "play");
+        assert_eq!(ev_json["events"][0]["payload"]["track"], "soundcloud:tracks:987654321");
+        assert_eq!(ev_json["events"][0]["payload"]["track_owner"], "soundcloud:users:777");
+        assert_eq!(ev_json["events"][0]["payload"]["user"], "soundcloud:users:4242");
+        assert_eq!(ev_json["events"][0]["payload"]["in_playlist"], "soundcloud:playlists:555");
+        assert_eq!(ev_json["events"][0]["payload"]["playhead_position"], 1200);
+        assert_eq!(ev_json["events"][0]["payload"]["track_length"], 185_000);
+        assert_eq!(ev_json["events"][0]["payload"]["track_authorization"], "auth_token_123");
+
+        let pause_ev = build_audio_event_payload(
+            &track,
+            Some(4242),
+            "pause",
+            5000,
+            None,
+            "manual",
+            "111111-222222-333333-444444",
+            "1736000000",
+            1_735_000_005_000,
+            "2026-12-29T15:38:05.000Z".to_string(),
+            None,
+        );
+        let pause_json = serde_json::to_value(&pause_ev).unwrap();
+        assert!(pause_json["events"][0]["payload"].get("track_authorization").is_none());
+        assert_eq!(pause_json["events"][0]["payload"]["pause_reason"], "user");
     }
 }

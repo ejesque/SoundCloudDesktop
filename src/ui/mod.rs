@@ -80,6 +80,10 @@ enum AsyncEvent {
         history: Vec<Track>,
         error: Option<String>,
     },
+    PlayHistorySynced {
+        tracks: Vec<Track>,
+        home_recently_played: Vec<HomeCardItem>,
+    },
     SearchLoaded {
         append: bool,
         items: Vec<SearchResultItem>,
@@ -906,6 +910,17 @@ impl SoundCloudApp {
                     self.library.stations = stations;
                     self.library.following = following;
                     self.library.history = history;
+                }
+                AsyncEvent::PlayHistorySynced {
+                    tracks,
+                    home_recently_played,
+                } => {
+                    if !tracks.is_empty() {
+                        self.library.history = tracks;
+                    }
+                    if !home_recently_played.is_empty() {
+                        self.home.recently_played = home_recently_played;
+                    }
                 }
                 AsyncEvent::SearchLoaded {
                     append,
@@ -2225,32 +2240,61 @@ impl SoundCloudApp {
     }
 
     fn record_track_played_official(&mut self, track: Track, playhead_ms: u64) {
-        // 1. Update local Library history & Home Recently Played immediately so UI feels instant
-        self.library.history.retain(|t| t.id != track.id);
-        self.library.history.insert(0, track.clone());
-        if self.library.history.len() > 50 {
-            self.library.history.truncate(50);
-        }
-        let home_item = HomeCardItem::Track(track.clone());
-        let key = home_item.dedup_key();
-        self.home.recently_played.retain(|it| it.dedup_key() != key);
-        self.home.recently_played.insert(0, home_item);
-        if self.home.recently_played.len() > 25 {
-            self.home.recently_played.truncate(25);
-        }
-
-        // 2. Report to official SoundCloud /me/play-history & eventlogger in background
+        // Send official SoundCloud `POST /me/play-history` + EventGateway `POST /me` to SoundCloud's
+        // servers, and ONLY update Library/Home history from SoundCloud's real server response
+        // (`GET /me/play-history/tracks` + `GET /me/play-history/contexts`) once confirmed.
         let client = self.client.clone();
         let ctx_urn = self.active_context_urn.clone();
+        let my_user_id = self.me.as_ref().map(|u| u.id);
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+
         self.rt.spawn(async move {
-            if let Err(e) = client.record_play_history(&track, ctx_urn.as_deref()).await {
-                tracing::debug!("Play-history report for track {} skipped: {}", track.id, e);
-            }
+            let history_ok = match client.record_play_history(&track, ctx_urn.as_deref()).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to record SoundCloud /me/play-history for track {}: {}",
+                        track.id,
+                        e
+                    );
+                    false
+                }
+            };
+
             if let Err(e) = client
-                .report_playback_event(&track, "play", playhead_ms, ctx_urn.as_deref(), "manual")
+                .report_playback_event(
+                    &track,
+                    my_user_id,
+                    "play",
+                    playhead_ms,
+                    ctx_urn.as_deref(),
+                    "manual",
+                )
                 .await
             {
-                tracing::debug!("Playback play telemetry for track {} skipped: {}", track.id, e);
+                tracing::warn!(
+                    "Failed to send SoundCloud EventGateway play event for track {}: {}",
+                    track.id,
+                    e
+                );
+            }
+
+            // Re-fetch authoritative server-side play history after SoundCloud confirms HTTP 2xx
+            if history_ok && client.is_authenticated() {
+                let (tracks_res, home_res) =
+                    tokio::join!(client.get_play_history(), client.get_recently_played_home());
+                let tracks: Vec<Track> = tracks_res
+                    .map(|c| c.collection.into_iter().filter_map(|i| i.track).collect())
+                    .unwrap_or_default();
+                let home_recently_played = home_res.unwrap_or_default();
+                if !tracks.is_empty() || !home_recently_played.is_empty() {
+                    let _ = tx.send(AsyncEvent::PlayHistorySynced {
+                        tracks,
+                        home_recently_played,
+                    });
+                    Self::wake(&waker);
+                }
             }
         });
     }
@@ -2264,10 +2308,26 @@ impl SoundCloudApp {
     ) {
         let client = self.client.clone();
         let ctx_urn = self.active_context_urn.clone();
+        let my_user_id = self.me.as_ref().map(|u| u.id);
         self.rt.spawn(async move {
-            let _ = client
-                .report_playback_event(&track, action, playhead_ms, ctx_urn.as_deref(), trigger)
-                .await;
+            if let Err(e) = client
+                .report_playback_event(
+                    &track,
+                    my_user_id,
+                    action,
+                    playhead_ms,
+                    ctx_urn.as_deref(),
+                    trigger,
+                )
+                .await
+            {
+                tracing::warn!(
+                    "Failed to send SoundCloud EventGateway {} event for track {}: {}",
+                    action,
+                    track.id,
+                    e
+                );
+            }
         });
     }
 
@@ -2981,16 +3041,16 @@ impl rust_glass::App for SoundCloudApp {
         // 3. Poll audio playback state
         let snap = self.audio.snapshot();
 
-        // Official SoundCloud play-history & playback reporting once actively listened >= 3s
-        // (or >= 35% for very short tracks), strictly once per playback session.
+        // Official SoundCloud play-history & EventGateway reporting once actively played >= 1s
+        // (matching soundcloud.com `waitForPlayThreshold` = 1000ms), strictly once per playback session.
         if snap.status == PlaybackStatus::Playing
             && self.play_session_seq != 0
             && self.play_history_reported_seq != self.play_session_seq
         {
-            let threshold_secs = if snap.duration_secs > 1.0 && snap.duration_secs < 10.0 {
-                (snap.duration_secs * 0.35).max(1.0)
+            let threshold_secs = if snap.duration_secs > 0.2 && snap.duration_secs < 2.0 {
+                (snap.duration_secs * 0.5).max(0.2)
             } else {
-                3.0
+                1.0
             };
             if snap.position_secs >= threshold_secs {
                 self.play_history_reported_seq = self.play_session_seq;

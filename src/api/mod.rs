@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use parking_lot::RwLock;
 use rand::Rng as _;
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,8 +14,21 @@ use std::time::Duration;
 pub const API_V2_BASE: &str = "https://api-v2.soundcloud.com";
 pub const WEB_BASE: &str = "https://soundcloud.com";
 pub const DEFAULT_APP_VERSION: &str = "1736000000";
+pub const SC_WEB_CLIENT_APPLICATION_ID: u64 = 46941;
+const EVENTGATEWAY_FALLBACK_URL: &str = "https://no9pldds1lmn3.soundcloud.com/me";
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+fn generate_anonymous_id() -> String {
+    let mut rng = rand::rng();
+    format!(
+        "{}-{}-{}-{}",
+        rng.random_range(100_000u32..1_000_000u32),
+        rng.random_range(100_000u32..1_000_000u32),
+        rng.random_range(100_000u32..1_000_000u32),
+        rng.random_range(100_000u32..1_000_000u32),
+    )
+}
 
 #[derive(Clone)]
 pub struct SoundCloudClient {
@@ -23,6 +36,7 @@ pub struct SoundCloudClient {
     client_id: Arc<RwLock<String>>,
     oauth_token: Arc<RwLock<String>>,
     app_version: Arc<RwLock<String>>,
+    anonymous_id: Arc<String>,
 }
 
 impl SoundCloudClient {
@@ -38,6 +52,7 @@ impl SoundCloudClient {
             client_id: Arc::new(RwLock::new(initial_client_id)),
             oauth_token: Arc::new(RwLock::new(oauth_token)),
             app_version: Arc::new(RwLock::new(DEFAULT_APP_VERSION.to_string())),
+            anonymous_id: Arc::new(generate_anonymous_id()),
         })
     }
 
@@ -47,6 +62,10 @@ impl SoundCloudClient {
     ) -> Result<reqwest::Client> {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_UA));
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/json, text/javascript, */*; q=0.1"),
+        );
         headers.insert(ORIGIN, HeaderValue::from_static(WEB_BASE));
         headers.insert(REFERER, HeaderValue::from_static("https://soundcloud.com/"));
 
@@ -117,6 +136,10 @@ impl SoundCloudClient {
 
     pub fn app_version(&self) -> String {
         self.app_version.read().clone()
+    }
+
+    pub fn anonymous_id(&self) -> &str {
+        self.anonymous_id.as_str()
     }
 
     /// Ensures a valid public `client_id` is available by scraping official `soundcloud.com` JS bundles if needed.
@@ -358,24 +381,78 @@ impl SoundCloudClient {
         Err(anyhow!("POST {} failed after retry", path))
     }
 
-    /// Sends official playback telemetry events to SoundCloud's `eventlogger.soundcloud.com/v2/events`.
-    pub async fn post_eventlogger_json<B: serde::Serialize>(&self, body: &B) -> Result<()> {
-        let cid = self.ensure_client_id().await?;
-        let mut url = url::Url::parse("https://eventlogger.soundcloud.com/v2/events")?;
-        url.query_pairs_mut()
+    /// Sends official playback telemetry events to SoundCloud's EventGateway endpoint
+    /// (`POST https://api-v2.soundcloud.com/me`, matching the live `soundcloud.com` web client,
+    /// with fallback to `https://no9pldds1lmn3.soundcloud.com/me`).
+    pub async fn post_eventgateway_json<B: serde::Serialize>(&self, body: &B) -> Result<reqwest::StatusCode> {
+        let raw_json = serde_json::to_string(body)?;
+        let mut cid = self.ensure_client_id().await?;
+        let app_ver = self.app_version();
+
+        for attempt in 1..=2 {
+            let mut url = url::Url::parse(&format!("{}/me", API_V2_BASE))?;
+            url.query_pairs_mut()
+                .append_pair("client_id", &cid)
+                .append_pair("app_version", &app_ver)
+                .append_pair("app_locale", "en");
+
+            let resp = self
+                .http()
+                .post(url)
+                .header(CONTENT_TYPE, "text/plain;charset=UTF-8")
+                .body(raw_json.clone())
+                .send()
+                .await;
+
+            match resp {
+                Ok(r) => {
+                    let status = r.status();
+                    if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 1 {
+                        if let Ok(new_cid) = self.refresh_client_id().await {
+                            cid = new_cid;
+                            continue;
+                        }
+                    }
+                    if status.is_success() {
+                        return Ok(status);
+                    }
+                    let txt = r.text().await.unwrap_or_default();
+                    let snippet: String = txt.chars().take(200).collect();
+                    tracing::warn!(
+                        "EventGateway POST /me returned {} ({}), trying fallback collector",
+                        status,
+                        snippet
+                    );
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!("EventGateway POST /me network error: {}, trying fallback", e);
+                    break;
+                }
+            }
+        }
+
+        // Fallback to SoundCloud's dedicated EventGateway tracking collector
+        let mut fallback = url::Url::parse(EVENTGATEWAY_FALLBACK_URL)?;
+        fallback
+            .query_pairs_mut()
             .append_pair("client_id", &cid)
-            .append_pair("app_version", &self.app_version())
+            .append_pair("app_version", &app_ver)
             .append_pair("app_locale", "en");
         let resp = self
-            .apply_auth(self.http().post(url))
-            .json(body)
+            .http()
+            .post(fallback)
+            .header(CONTENT_TYPE, "text/plain;charset=UTF-8")
+            .body(raw_json)
             .send()
             .await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            return Err(anyhow!("EventLogger POST returned {}", status));
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            let snippet: String = txt.chars().take(200).collect();
+            return Err(anyhow!("EventGateway POST returned {}: {}", status, snippet));
         }
-        Ok(())
+        Ok(status)
     }
 
     pub async fn api_put_json<B: serde::Serialize, T: serde::de::DeserializeOwned>(
