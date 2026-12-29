@@ -519,6 +519,40 @@ impl Playlist {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct WebProfile {
+    pub url: String,
+    pub title: Option<String>,
+    pub service: Option<String>,
+    pub network: Option<String>,
+}
+
+impl WebProfile {
+    pub fn display_label(&self) -> String {
+        if let Some(ref title) = self.title {
+            if !title.trim().is_empty() {
+                return title.trim().to_string();
+            }
+        }
+        if let Some(ref svc) = self.service.as_ref().or(self.network.as_ref()) {
+            let trimmed = svc.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("personal") {
+                let mut chars = trimmed.chars();
+                if let Some(first) = chars.next() {
+                    return format!("{}{}", first.to_uppercase(), chars.as_str());
+                }
+            }
+        }
+        self.url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_start_matches("www.")
+            .trim_end_matches('/')
+            .to_string()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Comment {
     pub id: u64,
     pub body: String,
@@ -527,6 +561,7 @@ pub struct Comment {
     pub track_id: Option<u64>,
     pub user_id: Option<u64>,
     pub user: Option<User>,
+    pub track: Option<Track>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

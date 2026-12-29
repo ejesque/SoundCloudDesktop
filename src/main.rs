@@ -8,6 +8,7 @@ mod config;
 mod discord_rpc;
 mod i18n;
 mod image_cache;
+mod lyrics;
 mod models;
 mod secure_store;
 mod ui;

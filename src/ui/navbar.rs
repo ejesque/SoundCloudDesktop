@@ -10,8 +10,8 @@ use crate::ui::components::{
 use crate::updater::UpdateState;
 use crate::ui::theme::{
     BAR_SIDE_MARGIN, NAVBAR_HEIGHT, NAVBAR_TOP_MARGIN, SC_DANGER, SC_ORANGE, SC_ORANGE_HOVER,
-    SoundCloudPalette, floating_bar_material, rgba8, style_body, style_body_bold,
-    style_small_bold,
+    SoundCloudPalette, floating_bar_material, rgba8, smoked_thick_material, style_body,
+    style_body_bold, style_small, style_small_bold,
 };
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
@@ -30,6 +30,7 @@ pub fn show_navbar(
     ctx: &mut Context,
     current_route: &Route,
     search_input: &mut String,
+    search_history: &[String],
     focus_search_requested: &mut bool,
     me: Option<&User>,
     browser_auth_active: bool,
@@ -51,6 +52,10 @@ pub fn show_navbar(
     );
 
     let material = floating_bar_material(pal.is_dark);
+    let mut search_box_for_popup: Option<Rect> = None;
+    let mut search_edit_id_out: Option<Id> = None;
+    let mut search_is_focused_now = false;
+    let search_was_focused_prev: bool = ctx.get(Id::new("navbar_search_was_focused"));
 
     Panel::new("sc_floating_navbar", bar_rect)
         .corner(Corner::Radius(18.0))
@@ -331,6 +336,7 @@ pub fn show_navbar(
                     vec2(clamped_x, bar_rect.center().y - 17.0),
                     vec2(search_w, 34.0),
                 );
+                search_box_for_popup = Some(search_box);
                 let was_focused: bool = ui.ctx.get(Id::new("navbar_search_was_focused"));
                 let focus_t = ui.ctx.animate_bool(
                     Id::new("navbar_search_focus_anim"),
@@ -377,6 +383,8 @@ pub fn show_navbar(
                             .hint(i18n.t("Поиск треков и артистов", "Search tracks & artists")),
                     );
                     search_edit_id = Some(resp.id);
+                    search_edit_id_out = Some(resp.id);
+                    search_is_focused_now = resp.focused;
                     if resp.focused {
                         *any_text_focused = true;
                     }
@@ -386,17 +394,26 @@ pub fn show_navbar(
                     {
                         enter_pressed = true;
                     }
-                    ui.ctx.set(Id::new("navbar_search_was_focused"), resp.focused);
+                    if was_focused && ui.ctx.input.key_once(Key::Escape) {
+                        ui.ctx.set_focus(None);
+                        search_is_focused_now = false;
+                    }
+                    ui.ctx.set(Id::new("navbar_search_was_focused"), search_is_focused_now);
                 });
                 if *focus_search_requested {
                     if let Some(id) = search_edit_id {
                         ui.ctx.set_focus(Some(id));
+                        ui.ctx.set(Id::new("navbar_search_was_focused"), true);
+                        search_is_focused_now = true;
                     }
                     *focus_search_requested = false;
                 }
                 if enter_pressed {
                     let q = search_input.trim().to_string();
                     if !q.is_empty() {
+                        ui.ctx.set_focus(None);
+                        ui.ctx.set(Id::new("navbar_search_was_focused"), false);
+                        search_is_focused_now = false;
                         actions.push(AppAction::SubmitSearch {
                             query: q,
                             category: SearchCategory::Everything,
@@ -437,6 +454,194 @@ pub fn show_navbar(
             // 5. Custom dark frosted 3-button Liquid Glass Window Controls pill (`— □ ×`)
             paint_window_controls_pill(ui, assets, pill_rect, pal);
         });
+
+    // 6. Floating Liquid Glass Search History Dropdown directly beneath the Search capsule
+    if let Some(sb) = search_box_for_popup {
+        let query_lower = search_input.trim().to_lowercase();
+        let matches: Vec<&String> = search_history
+            .iter()
+            .filter(|item| {
+                query_lower.is_empty() || item.to_lowercase().contains(&query_lower)
+            })
+            .take(8)
+            .collect();
+
+        let wants_popup = !matches.is_empty() && (search_is_focused_now || search_was_focused_prev);
+        let popup_t = ctx.animate_bool(
+            Id::new("navbar_search_history_popup_anim"),
+            wants_popup,
+            Tuning::SNAP,
+        );
+
+        if popup_t > 0.02 && !matches.is_empty() {
+            let pop_w = sb.width().max(268.0).min(ctx.screen.width() - 32.0);
+            let row_h = 34.0;
+            let header_h = 28.0;
+            let pad = 10.0;
+            let pop_h = pad * 2.0 + header_h + matches.len() as f32 * row_h + 4.0;
+            let pop_x = (sb.center().x - pop_w * 0.5)
+                .clamp(16.0, (ctx.screen.max.x - pop_w - 16.0).max(16.0));
+            let pop_y = sb.max.y + 8.0 - (1.0 - popup_t) * 6.0;
+            let pop_rect = Rect::from_min_size(vec2(pop_x, pop_y), vec2(pop_w, pop_h));
+
+            let mut keep_search_focus = false;
+            let mut close_search_focus = false;
+
+            Panel::new("sc_search_history_popup", pop_rect)
+                .corner(Corner::Radius(16.0))
+                .material(if pal.is_dark {
+                    smoked_thick_material()
+                } else {
+                    Material::THICK
+                })
+                .padding(pad)
+                .order(Order::Popup)
+                .show(ctx, |ui| {
+                    ui.opacity = popup_t;
+                    let w = ui.available_width();
+
+                    // Header: "Recent searches" + "Clear"
+                    let hdr_r = ui.allocate(vec2(w, header_h));
+                    ui.row_in_rect("sh_hdr", hdr_r, |ui| {
+                        let title = ui.layout_text(
+                            i18n.t("История поиска", "Recent searches"),
+                            &style_small_bold(),
+                        );
+                        let tr = ui.allocate(vec2(title.size.x + 6.0, header_h));
+                        ui.painter().text(
+                            vec2(tr.min.x + 4.0, tr.center().y - title.size.y * 0.5),
+                            &title,
+                            pal.text_muted,
+                        );
+                        ui.spacer();
+                        let clr_lbl = ui.layout_text(
+                            i18n.t("Очистить", "Clear"),
+                            &style_small(),
+                        );
+                        let clr_r =
+                            ui.allocate_response(vec2(clr_lbl.size.x + 12.0, 24.0), Sense::Click);
+                        if clr_r.hovered {
+                            ui.ctx.set_cursor_pointer();
+                        }
+                        ui.painter().text(
+                            vec2(
+                                clr_r.rect.center().x - clr_lbl.size.x * 0.5,
+                                clr_r.rect.center().y - clr_lbl.size.y * 0.5,
+                            ),
+                            &clr_lbl,
+                            if clr_r.hovered {
+                                SC_ORANGE
+                            } else {
+                                pal.text_muted
+                            },
+                        );
+                        if clr_r.clicked {
+                            actions.push(AppAction::ClearSearchHistory);
+                            close_search_focus = true;
+                        }
+                    });
+
+                    ui.space(2.0);
+                    let search_ic = assets.icon_id(ui.ctx, AppIcon::Search);
+                    let x_ic = assets.icon_id(ui.ctx, AppIcon::X);
+
+                    for (idx, q) in matches.iter().enumerate() {
+                        let row_rect = ui.allocate(vec2(w, row_h));
+                        let del_rect = Rect::from_center_size(
+                            vec2(row_rect.max.x - 16.0, row_rect.center().y),
+                            Vec2::splat(24.0),
+                        );
+                        let click_rect = Rect {
+                            min: row_rect.min,
+                            max: vec2(del_rect.min.x - 4.0, row_rect.max.y),
+                        };
+
+                        let row_resp =
+                            ui.interact(ui.make_id(("sh_row", idx)), click_rect, Sense::Click);
+                        let del_resp =
+                            ui.interact(ui.make_id(("sh_del", idx)), del_rect, Sense::Click);
+                        if row_resp.hovered || del_resp.hovered {
+                            ui.ctx.set_cursor_pointer();
+                        }
+
+                        let row_hov = ui.ctx.animate_bool(
+                            ui.make_id(("sh_hov", idx)),
+                            row_resp.hovered || del_resp.hovered,
+                            Tuning::SNAP,
+                        );
+                        let text_w = (click_rect.width() - 32.0).max(60.0);
+                        let layout = ui.layout_text(q, &style_body().truncate(text_w));
+
+                        {
+                            let mut p = ui.painter();
+                            if row_hov > 0.02 {
+                                p.fill(
+                                    row_rect,
+                                    Corner::Radius(10.0),
+                                    pal.surface_hover.fade(0.85 * row_hov),
+                                );
+                            }
+                            let ic_r = Rect::from_center_size(
+                                vec2(row_rect.min.x + 15.0, row_rect.center().y),
+                                Vec2::splat(13.0),
+                            );
+                            p.image(
+                                ic_r,
+                                0.0,
+                                search_ic,
+                                FULL_UV,
+                                pal.text_muted.lerp(SC_ORANGE, row_hov),
+                            );
+                            p.text(
+                                vec2(
+                                    row_rect.min.x + 30.0,
+                                    row_rect.center().y - layout.size.y * 0.5,
+                                ),
+                                &layout,
+                                pal.text_secondary.lerp(pal.text_primary, row_hov),
+                            );
+                            let x_r = Rect::from_center_size(del_rect.center(), Vec2::splat(11.0));
+                            p.image(
+                                x_r,
+                                0.0,
+                                x_ic,
+                                FULL_UV,
+                                if del_resp.hovered {
+                                    SC_ORANGE
+                                } else {
+                                    pal.text_muted.fade(0.55 + 0.45 * row_hov)
+                                },
+                            );
+                        }
+
+                        if del_resp.clicked {
+                            actions.push(AppAction::RemoveSearchHistoryItem((*q).clone()));
+                            keep_search_focus = true;
+                        } else if row_resp.clicked {
+                            *search_input = (*q).clone();
+                            close_search_focus = true;
+                            actions.push(AppAction::SubmitSearch {
+                                query: (*q).clone(),
+                                category: SearchCategory::Everything,
+                                time: SearchTimeFilter::Any,
+                                duration: SearchDurationFilter::Any,
+                            });
+                        }
+                    }
+                });
+
+            if close_search_focus {
+                ctx.set_focus(None);
+                ctx.set(Id::new("navbar_search_was_focused"), false);
+            } else if keep_search_focus {
+                if let Some(id) = search_edit_id_out {
+                    ctx.set_focus(Some(id));
+                    ctx.set(Id::new("navbar_search_was_focused"), true);
+                    *any_text_focused = true;
+                }
+            }
+        }
+    }
 }
 
 fn paint_window_controls_pill(

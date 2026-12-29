@@ -608,8 +608,23 @@ impl AppConfig {
         }
         self.search_history.retain(|x| !x.eq_ignore_ascii_case(&q));
         self.search_history.insert(0, q);
-        self.search_history.truncate(15);
+        self.search_history.truncate(20);
         self.save();
+    }
+
+    pub fn remove_search_history(&mut self, query: &str) {
+        let before = self.search_history.len();
+        self.search_history.retain(|x| !x.eq_ignore_ascii_case(query));
+        if self.search_history.len() != before {
+            self.save();
+        }
+    }
+
+    pub fn clear_search_history(&mut self) {
+        if !self.search_history.is_empty() {
+            self.search_history.clear();
+            self.save();
+        }
     }
 }
 

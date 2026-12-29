@@ -36,6 +36,8 @@ pub enum ProfileTab {
     Albums,
     Playlists,
     Reposts,
+    Likes,
+    Following,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +78,10 @@ pub enum AppAction {
     SetVolume(f32),
     ToggleMute,
     ToggleQueueDrawer,
+    ToggleLyricsMode,
+    CloseLyricsMode,
+    RetryLyrics,
+    AdjustLyricsOffset(f64),
     AddToQueue(Track),
     PlayQueueIndex(usize),
     RemoveQueueIndex(usize),
@@ -107,6 +113,8 @@ pub enum AppAction {
         time: SearchTimeFilter,
         duration: SearchDurationFilter,
     },
+    RemoveSearchHistoryItem(String),
+    ClearSearchHistory,
     LoadMoreSearch,
     LoadMoreFeed,
     RefreshHome,

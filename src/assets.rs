@@ -62,6 +62,7 @@ pub enum Icon {
     Volume1,
     VolumeX,
     ListMusic,
+    Lyrics,
 
     // Utility, VPN & CRUD
     Plus,
@@ -96,7 +97,7 @@ impl Icon {
     pub const RESTORE: Self = Self::Copy;
     pub const CLOSE: Self = Self::X;
 
-    /// Complete list of all 37 embedded icons.
+    /// Complete list of all 38 embedded icons.
     pub const ALL: &'static [Self] = &[
         Self::Home,
         Self::Rss,
@@ -120,6 +121,7 @@ impl Icon {
         Self::Volume1,
         Self::VolumeX,
         Self::ListMusic,
+        Self::Lyrics,
         Self::Plus,
         Self::Share2,
         Self::ExternalLink,
@@ -162,6 +164,7 @@ impl Icon {
             Self::Volume1 => "volume-1",
             Self::VolumeX => "volume-x",
             Self::ListMusic => "list-music",
+            Self::Lyrics => "lyrics",
             Self::Plus => "plus",
             Self::Share2 => "share-2",
             Self::ExternalLink => "external-link",
@@ -205,6 +208,7 @@ impl Icon {
             "volume-1" | "volume-low" => Some(Self::Volume1),
             "volume-x" | "mute" | "muted" => Some(Self::VolumeX),
             "list-music" | "queue" => Some(Self::ListMusic),
+            "lyrics" | "mic" => Some(Self::Lyrics),
             "plus" | "add" => Some(Self::Plus),
             "share-2" | "share" => Some(Self::Share2),
             "external-link" | "open-external" => Some(Self::ExternalLink),
@@ -249,6 +253,7 @@ impl Icon {
             Self::Volume1 => include_bytes!("../assets/icons/volume-1.png"),
             Self::VolumeX => include_bytes!("../assets/icons/volume-x.png"),
             Self::ListMusic => include_bytes!("../assets/icons/list-music.png"),
+            Self::Lyrics => include_bytes!("../assets/icons/lyrics.png"),
             Self::Plus => include_bytes!("../assets/icons/plus.png"),
             Self::Share2 => include_bytes!("../assets/icons/share-2.png"),
             Self::ExternalLink => include_bytes!("../assets/icons/external-link.png"),
@@ -530,7 +535,7 @@ mod tests {
 
     #[test]
     fn all_icons_are_crisp_64x64_white_rgba_pngs_with_zero_halo() {
-        assert_eq!(Icon::ALL.len(), 37);
+        assert_eq!(Icon::ALL.len(), 38);
         assert_eq!(Icon::LOCK, Icon::Lock);
         assert_eq!(Icon::from_name("lock"), Some(Icon::LOCK));
         for &icon in Icon::ALL {

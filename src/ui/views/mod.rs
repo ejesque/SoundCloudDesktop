@@ -1,6 +1,7 @@
 pub mod feed;
 pub mod home;
 pub mod library;
+pub mod lyrics;
 pub mod playlist_detail;
 pub mod profile;
 pub mod queue_drawer;

@@ -1,14 +1,16 @@
-use crate::assets::Icon as AppIcon;
-use crate::i18n::format_count;
-use crate::models::{Playlist, StreamItem, Track, User};
+use crate::assets::{FULL_UV, Icon as AppIcon};
+use crate::audio::PlaybackStatus;
+use crate::i18n::{format_count, format_relative_time};
+use crate::models::{Comment, Playlist, StreamItem, Track, User, WebProfile};
 use crate::ui::actions::{AppAction, ProfileTab, Route};
 use crate::ui::components::{
-    SharedUiContext, action_button, paint_artwork, paint_verified_badge, show_glass_tab_bar,
-    show_square_playlist_card, show_stream_track_card, static_text,
+    SharedUiContext, action_button, clickable_text, paint_artwork, paint_verified_badge,
+    show_glass_tab_bar, show_square_playlist_card, show_stream_track_card, show_user_card,
+    static_text,
 };
 use crate::ui::theme::{
-    SC_ORANGE, glass_card_material, hairline_divider, rgba8, style_body, style_body_bold,
-    style_display, style_small,
+    SC_ORANGE, SC_ORANGE_HOVER, glass_card_material, hairline_divider, rgba8, style_body,
+    style_body_bold, style_display, style_heading, style_small, style_small_bold,
 };
 use rust_glass::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -43,6 +45,17 @@ pub struct ProfileTabData {
     pub tracks: Vec<Track>,
     pub playlists: Vec<Playlist>,
     pub reposts: Vec<StreamItem>,
+    pub liked_tracks: Vec<Track>,
+    pub followings: Vec<User>,
+}
+
+#[derive(Clone, Default)]
+pub struct ProfileSidebarData {
+    pub likes: Vec<Track>,
+    pub followings: Vec<User>,
+    pub web_profiles: Vec<WebProfile>,
+    pub comments: Vec<Comment>,
+    pub loading: bool,
 }
 
 #[derive(Default)]
@@ -51,6 +64,7 @@ pub struct ProfileState {
     pub user: Option<User>,
     pub tabs: HashMap<ProfileTab, ProfileTabData>,
     pub loading_tabs: HashSet<ProfileTab>,
+    pub sidebar: ProfileSidebarData,
 }
 
 pub fn show_profile_view(
@@ -232,12 +246,13 @@ pub fn show_profile_view(
         (ProfileTab::All, ctx.i18n.t("Все", "All")),
         (
             ProfileTab::Popular,
-            ctx.i18n.t("Популярные треки", "Popular tracks"),
+            ctx.i18n.t("Популярные", "Popular tracks"),
         ),
         (ProfileTab::Tracks, ctx.i18n.t("Треки", "Tracks")),
         (ProfileTab::Albums, ctx.i18n.t("Альбомы", "Albums")),
         (ProfileTab::Playlists, ctx.i18n.t("Плейлисты", "Playlists")),
         (ProfileTab::Reposts, ctx.i18n.t("Репосты", "Reposts")),
+        (ProfileTab::Likes, ctx.i18n.t("Лайки", "Likes")),
     ];
     let tab_items: Vec<(Option<AppIcon>, &str)> =
         tab_defs.iter().map(|(_, lbl)| (None, *lbl)).collect();
@@ -261,19 +276,77 @@ pub fn show_profile_view(
     hairline_divider(ui, ctx.pal);
     ui.space(16.0);
 
-    let prev_opacity = ui.opacity;
-    ui.opacity *= body_opacity;
+    // Official SoundCloud 2-column profile body: left main content + right info/Likes/Following sidebar
+    let show_sidebar = hero_w >= 820.0;
+    if show_sidebar {
+        let side_w = 300.0;
+        let gap = 26.0;
+        let main_w = (hero_w - side_w - gap).max(420.0);
+        ui.columns_top(&[main_w, side_w], gap, |ui, col| {
+            if col == 0 {
+                let prev_opacity = ui.opacity;
+                ui.opacity *= body_opacity;
+                show_profile_tab_body(ui, active_tab, &user, state, main_w, ctx, actions);
+                ui.opacity = prev_opacity;
+            } else {
+                show_profile_sidebar(ui, &user, &state.sidebar, side_w, ctx, actions);
+            }
+        });
+    } else {
+        let prev_opacity = ui.opacity;
+        ui.opacity *= body_opacity;
+        if let Some(ref desc) = user.description {
+            if !desc.trim().is_empty() {
+                static_text(
+                    ui,
+                    desc,
+                    style_small().wrap(hero_w),
+                    ctx.pal.text_secondary,
+                );
+                ui.space(14.0);
+            }
+        }
+        show_profile_tab_body(ui, active_tab, &user, state, hero_w, ctx, actions);
+        ui.opacity = prev_opacity;
+    }
+}
 
-    if let Some(ref desc) = user.description {
-        if !desc.trim().is_empty() {
+fn show_profile_tab_body(
+    ui: &mut Ui,
+    active_tab: ProfileTab,
+    user: &User,
+    state: &ProfileState,
+    col_w: f32,
+    ctx: &mut SharedUiContext<'_>,
+    actions: &mut Vec<AppAction>,
+) {
+    if active_tab == ProfileTab::Following {
+        let hdr_r = ui.allocate(vec2(col_w, 28.0));
+        ui.row_in_rect("prof_following_hdr", hdr_r, |ui| {
             static_text(
                 ui,
-                desc,
-                style_small().wrap(hero_w),
-                ctx.pal.text_secondary,
+                ctx.i18n.t("Подписки", "Following"),
+                style_heading(),
+                ctx.pal.text_primary,
             );
-            ui.space(14.0);
-        }
+            ui.spacer();
+            if clickable_text(
+                ui,
+                ctx.i18n.t("← Все публикации", "← Back to All"),
+                style_small_bold(),
+                SC_ORANGE,
+                Some(SC_ORANGE_HOVER),
+                false,
+            )
+            .clicked
+            {
+                actions.push(AppAction::Navigate(Route::Profile(
+                    user.id,
+                    ProfileTab::All,
+                )));
+            }
+        });
+        ui.space(12.0);
     }
 
     let Some(tab_data) = state.tabs.get(&active_tab) else {
@@ -283,7 +356,6 @@ pub fn show_profile_view(
                 ui.spinner();
             });
         }
-        ui.opacity = prev_opacity;
         return;
     };
 
@@ -295,7 +367,7 @@ pub fn show_profile_view(
                 .filter_map(|r| r.track.clone())
                 .collect();
             for item in &tab_data.all_items {
-                let rep = if item.is_repost() { Some(&user) } else { None };
+                let rep = if item.is_repost() { Some(user) } else { None };
                 if let Some(ref tr) = item.track {
                     show_stream_track_card(ui, tr, rep, &[], ctx, Some(q.clone()), actions);
                     ui.space(14.0);
@@ -331,7 +403,7 @@ pub fn show_profile_view(
             }
         }
         ProfileTab::Albums | ProfileTab::Playlists => {
-            let cols = ((hero_w / 190.0) as usize).clamp(2, 6);
+            let cols = ((col_w / 190.0) as usize).clamp(2, 5);
             for chunk in tab_data.playlists.chunks(cols) {
                 ui.horizontal(|ui| {
                     ui.spacing = 18.0;
@@ -361,7 +433,7 @@ pub fn show_profile_view(
                     show_stream_track_card(
                         ui,
                         tr,
-                        Some(&user),
+                        Some(user),
                         &[],
                         ctx,
                         Some(q.clone()),
@@ -379,9 +451,456 @@ pub fn show_profile_view(
                 );
             }
         }
+        ProfileTab::Likes => {
+            let q = tab_data.liked_tracks.clone();
+            for tr in &tab_data.liked_tracks {
+                show_stream_track_card(ui, tr, None, &[], ctx, Some(q.clone()), actions);
+                ui.space(14.0);
+            }
+            if tab_data.liked_tracks.is_empty() {
+                static_text(
+                    ui,
+                    ctx.i18n.t("Лайков пока нет", "No liked tracks yet"),
+                    style_body(),
+                    ctx.pal.text_muted,
+                );
+            }
+        }
+        ProfileTab::Following => {
+            let cols = ((col_w / 185.0) as usize).clamp(2, 4);
+            for chunk in tab_data.followings.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing = 18.0;
+                    for u in chunk {
+                        show_user_card(ui, u, ctx, actions);
+                    }
+                });
+                ui.space(16.0);
+            }
+            if tab_data.followings.is_empty() {
+                static_text(
+                    ui,
+                    ctx.i18n.t("Подписок нет", "Not following anyone yet"),
+                    style_body(),
+                    ctx.pal.text_muted,
+                );
+            }
+        }
+    }
+}
+
+/// Official SoundCloud right-hand profile sidebar:
+/// Stats (Followers / Following / Tracks), Bio & Web Links, Likes preview, Following preview, and Comments.
+fn show_profile_sidebar(
+    ui: &mut Ui,
+    user: &User,
+    sidebar: &ProfileSidebarData,
+    side_w: f32,
+    ctx: &mut SharedUiContext<'_>,
+    actions: &mut Vec<AppAction>,
+) {
+    // 1. 3-column Stats row (matching soundcloud.com)
+    let stat_w = (side_w - 16.0) / 3.0;
+    let stats_r = ui.allocate(vec2(side_w, 46.0));
+    ui.row_in_rect("prof_side_stats", stats_r, |ui| {
+        ui.spacing = 8.0;
+        let items: [(&str, u64, Option<ProfileTab>); 3] = [
+            (
+                ctx.i18n.t("Подписчики", "Followers"),
+                user.followers_count.unwrap_or(0),
+                None,
+            ),
+            (
+                ctx.i18n.t("Подписки", "Following"),
+                user.followings_count.unwrap_or(0),
+                Some(ProfileTab::Following),
+            ),
+            (
+                ctx.i18n.t("Треки", "Tracks"),
+                user.track_count.unwrap_or(0),
+                Some(ProfileTab::Tracks),
+            ),
+        ];
+        for (idx, (label, count, target_tab)) in items.into_iter().enumerate() {
+            let cell = ui.allocate_response(
+                vec2(stat_w, 46.0),
+                if target_tab.is_some() {
+                    Sense::Click
+                } else {
+                    Sense::Hover
+                },
+            );
+            if target_tab.is_some() && cell.hovered {
+                ui.ctx.set_cursor_pointer();
+            }
+            let lbl_l = ui.layout_text(label, &style_small().truncate(stat_w - 4.0));
+            let val_str = format_count(count);
+            let val_l = ui.layout_text(&val_str, &style_heading());
+            let mut p = ui.painter();
+            if idx > 0 {
+                p.line(
+                    vec2(cell.rect.min.x - 4.0, cell.rect.min.y + 4.0),
+                    vec2(cell.rect.min.x - 4.0, cell.rect.max.y - 4.0),
+                    1.0,
+                    ctx.pal.divider,
+                );
+            }
+            p.text(
+                vec2(cell.rect.min.x + 2.0, cell.rect.min.y + 2.0),
+                &lbl_l,
+                ctx.pal.text_muted,
+            );
+            p.text(
+                vec2(cell.rect.min.x + 2.0, cell.rect.min.y + 20.0),
+                &val_l,
+                if target_tab.is_some() && cell.hovered {
+                    SC_ORANGE
+                } else {
+                    ctx.pal.text_primary
+                },
+            );
+            if cell.clicked {
+                if let Some(tab) = target_tab {
+                    actions.push(AppAction::Navigate(Route::Profile(user.id, tab)));
+                }
+            }
+        }
+    });
+
+    ui.space(12.0);
+
+    // 2. Bio / Description
+    if let Some(ref desc) = user.description {
+        let trimmed = desc.trim();
+        if !trimmed.is_empty() {
+            static_text(
+                ui,
+                trimmed,
+                style_small().wrap(side_w),
+                ctx.pal.text_secondary,
+            );
+            ui.space(12.0);
+        }
     }
 
-    ui.opacity = prev_opacity;
+    // 3. Web Profiles / External Links
+    if !sidebar.web_profiles.is_empty() {
+        let link_ic = ctx.assets.icon_id(ui.ctx, AppIcon::ExternalLink);
+        for (idx, wp) in sidebar.web_profiles.iter().take(6).enumerate() {
+            let label = wp.display_label();
+            let row = ui.allocate_response(vec2(side_w, 24.0), Sense::Click);
+            if row.hovered {
+                ui.ctx.set_cursor_pointer();
+            }
+            let layout = ui.layout_text(&label, &style_small().truncate(side_w - 22.0));
+            let col = if row.hovered {
+                SC_ORANGE
+            } else {
+                ctx.pal.text_secondary
+            };
+            {
+                let mut p = ui.painter();
+                let ir = Rect::from_center_size(
+                    vec2(row.rect.min.x + 7.0, row.rect.center().y),
+                    Vec2::splat(12.0),
+                );
+                p.image(ir, 0.0, link_ic, FULL_UV, col);
+                p.text(
+                    vec2(row.rect.min.x + 20.0, row.rect.center().y - layout.size.y * 0.5),
+                    &layout,
+                    col,
+                );
+            }
+            if row.clicked && !wp.url.trim().is_empty() {
+                actions.push(AppAction::OpenExternalUrl(wp.url.clone()));
+            }
+            let _ = idx;
+        }
+        ui.space(10.0);
+    }
+
+    // 4. Likes Section (just like soundcloud.com)
+    let likes_count = user.likes_count.unwrap_or(sidebar.likes.len() as u64);
+    if !sidebar.likes.is_empty() || likes_count > 0 {
+        hairline_divider(ui, ctx.pal);
+        ui.space(12.0);
+        let likes_hdr = format!(
+            "{} {}",
+            format_count(likes_count),
+            ctx.i18n.t("лайков", "likes")
+        );
+        sidebar_section_header(
+            ui,
+            ctx,
+            AppIcon::Heart,
+            &likes_hdr,
+            Some(ctx.i18n.t("Смотреть все", "View all")),
+            side_w,
+            || {
+                actions.push(AppAction::Navigate(Route::Profile(
+                    user.id,
+                    ProfileTab::Likes,
+                )));
+            },
+        );
+        ui.space(8.0);
+        if sidebar.loading && sidebar.likes.is_empty() {
+            ui.add(Spinner::new().size(16.0));
+        } else {
+            let queue_all = sidebar.likes.clone();
+            for tr in sidebar.likes.iter().take(5) {
+                sidebar_compact_track_row(ui, tr, &queue_all, side_w, ctx, actions);
+                ui.space(6.0);
+            }
+        }
+        ui.space(8.0);
+    }
+
+    // 5. Following Section
+    let follow_count = user
+        .followings_count
+        .unwrap_or(sidebar.followings.len() as u64);
+    if !sidebar.followings.is_empty() || follow_count > 0 {
+        hairline_divider(ui, ctx.pal);
+        ui.space(12.0);
+        let follow_hdr = format!(
+            "{} {}",
+            format_count(follow_count),
+            ctx.i18n.t("подписок", "following")
+        );
+        sidebar_section_header(
+            ui,
+            ctx,
+            AppIcon::User,
+            &follow_hdr,
+            Some(ctx.i18n.t("Смотреть все", "View all")),
+            side_w,
+            || {
+                actions.push(AppAction::Navigate(Route::Profile(
+                    user.id,
+                    ProfileTab::Following,
+                )));
+            },
+        );
+        ui.space(8.0);
+        if sidebar.loading && sidebar.followings.is_empty() {
+            ui.add(Spinner::new().size(16.0));
+        } else {
+            for u in sidebar.followings.iter().take(5) {
+                sidebar_compact_user_row(ui, u, side_w, ctx, actions);
+                ui.space(6.0);
+            }
+        }
+        ui.space(8.0);
+    }
+
+    // 6. Recent Comments Section
+    if !sidebar.comments.is_empty() {
+        hairline_divider(ui, ctx.pal);
+        ui.space(12.0);
+        let cmt_hdr = format!(
+            "{} {}",
+            sidebar.comments.len(),
+            ctx.i18n.t("комментариев", "comments")
+        );
+        sidebar_section_header(ui, ctx, AppIcon::Bell, &cmt_hdr, None, side_w, || {});
+        ui.space(8.0);
+        for c in sidebar.comments.iter().take(4) {
+            if let Some(ref tr) = c.track {
+                let hdr = format!("{} {}", ctx.i18n.t("к", "on"), tr.title);
+                if clickable_text(
+                    ui,
+                    &hdr,
+                    style_small_bold().truncate(side_w),
+                    ctx.pal.text_secondary,
+                    Some(SC_ORANGE),
+                    false,
+                )
+                .clicked
+                {
+                    actions.push(AppAction::OpenTrack(tr.clone()));
+                }
+            }
+            static_text(
+                ui,
+                &format!("«{}»", c.body.trim()),
+                style_small().wrap(side_w),
+                ctx.pal.text_primary,
+            );
+            if !c.created_at.is_empty() {
+                static_text(
+                    ui,
+                    &format_relative_time(&c.created_at, ctx.i18n.lang),
+                    style_small(),
+                    ctx.pal.text_muted,
+                );
+            }
+            ui.space(8.0);
+        }
+    }
+}
+
+fn sidebar_section_header(
+    ui: &mut Ui,
+    ctx: &mut SharedUiContext<'_>,
+    icon: AppIcon,
+    title: &str,
+    action_label: Option<&str>,
+    width: f32,
+    on_action: impl FnOnce(),
+) {
+    let hdr_r = ui.allocate(vec2(width, 22.0));
+    ui.row_in_rect(("prof_sh", title), hdr_r, |ui| {
+        ui.spacing = 6.0;
+        let ic_r = ui.allocate(Vec2::splat(14.0));
+        ctx.assets
+            .paint_icon(ui, ic_r, icon, ctx.pal.text_muted);
+        static_text(ui, title, style_small_bold(), ctx.pal.text_secondary);
+        ui.spacer();
+        if let Some(lbl) = action_label {
+            if clickable_text(
+                ui,
+                lbl,
+                style_small(),
+                ctx.pal.text_muted,
+                Some(SC_ORANGE),
+                false,
+            )
+            .clicked
+            {
+                on_action();
+            }
+        }
+    });
+}
+
+fn sidebar_compact_track_row(
+    ui: &mut Ui,
+    track: &Track,
+    context_queue: &[Track],
+    width: f32,
+    ctx: &mut SharedUiContext<'_>,
+    actions: &mut Vec<AppAction>,
+) {
+    let is_current = ctx.current_track_id == Some(track.id);
+    let is_playing = is_current && *ctx.playback_status == PlaybackStatus::Playing;
+    let row_r = ui.allocate(vec2(width, 46.0));
+
+    ui.row_in_rect(("prof_like_row", track.id), row_r, |ui| {
+        ui.spacing = 10.0;
+        let art = track.artwork_200();
+        let (art_rect, art_resp) =
+            paint_artwork(ui, ctx.images, art.as_deref(), Vec2::splat(40.0), 6.0, ctx.pal);
+        if art_resp.hovered {
+            ui.ctx.set_cursor_pointer();
+        }
+        let show_overlay = art_resp.hovered || is_current;
+        if show_overlay {
+            let ic = if is_playing {
+                AppIcon::Pause
+            } else {
+                AppIcon::Play
+            };
+            let ic_id = ctx.assets.icon_id(ui.ctx, ic);
+            let mut p = ui.painter();
+            p.fill(art_rect, 6.0, Color::black(0.45));
+            let circle = Rect::from_center_size(art_rect.center(), Vec2::splat(24.0));
+            p.fill(circle, Corner::Capsule, SC_ORANGE);
+            p.image(
+                Rect::from_center_size(art_rect.center(), Vec2::splat(11.0)),
+                0.0,
+                ic_id,
+                FULL_UV,
+                Color::WHITE,
+            );
+        }
+        if art_resp.clicked {
+            if is_current {
+                actions.push(AppAction::TogglePlayPause);
+            } else {
+                actions.push(AppAction::PlayTrack {
+                    track: track.clone(),
+                    context_queue: Some(context_queue.to_vec()),
+                });
+            }
+        }
+
+        let text_w = (width - 54.0).max(120.0);
+        ui.vertical(text_w, |ui| {
+            ui.spacing = 2.0;
+            if clickable_text(
+                ui,
+                track.artist_name(),
+                style_small().truncate(text_w),
+                ctx.pal.text_muted,
+                Some(ctx.pal.text_primary),
+                false,
+            )
+            .clicked
+            {
+                if let Some(ref u) = track.user {
+                    actions.push(AppAction::OpenUser(u.clone()));
+                }
+            }
+            if clickable_text(
+                ui,
+                &track.title,
+                style_body_bold().truncate(text_w),
+                if is_current {
+                    SC_ORANGE
+                } else {
+                    ctx.pal.text_primary
+                },
+                Some(SC_ORANGE_HOVER),
+                false,
+            )
+            .clicked
+            {
+                actions.push(AppAction::OpenTrack(track.clone()));
+            }
+        });
+    });
+}
+
+fn sidebar_compact_user_row(
+    ui: &mut Ui,
+    user: &User,
+    width: f32,
+    ctx: &mut SharedUiContext<'_>,
+    actions: &mut Vec<AppAction>,
+) {
+    let row_r = ui.allocate(vec2(width, 44.0));
+    ui.row_in_rect(("prof_fol_row", user.id), row_r, |ui| {
+        ui.spacing = 10.0;
+        let av = user.avatar_high_res();
+        let (_, av_resp) =
+            paint_artwork(ui, ctx.images, av.as_deref(), Vec2::splat(38.0), 19.0, ctx.pal);
+        if av_resp.clicked {
+            actions.push(AppAction::OpenUser(user.clone()));
+        }
+        let text_w = (width - 52.0).max(120.0);
+        ui.vertical(text_w, |ui| {
+            ui.spacing = 2.0;
+            if clickable_text(
+                ui,
+                user.display_name(),
+                style_body_bold().truncate(text_w),
+                ctx.pal.text_primary,
+                Some(SC_ORANGE_HOVER),
+                false,
+            )
+            .clicked
+            {
+                actions.push(AppAction::OpenUser(user.clone()));
+            }
+            let meta = format!(
+                "{} {}",
+                format_count(user.followers_count.unwrap_or(0)),
+                ctx.i18n.t("подписчиков", "followers")
+            );
+            static_text(ui, &meta, style_small().truncate(text_w), ctx.pal.text_muted);
+        });
+    });
 }
 
 #[cfg(test)]

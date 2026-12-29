@@ -14,6 +14,7 @@ use crate::config::{AppConfig, Language, ThemeMode};
 use crate::discord_rpc::DiscordRpcHandle;
 use crate::i18n::{I18n, format_relative_time};
 use crate::image_cache::ImageCache;
+use crate::lyrics::{self, LyricsLoadState, TrackLyrics};
 use crate::models::*;
 use crate::ui::actions::{AppAction, LibraryTab, ProfileTab, RepeatMode, Route};
 use crate::ui::components::{
@@ -30,8 +31,11 @@ use crate::ui::theme::{
 use crate::ui::views::feed::{FeedState, show_feed_view};
 use crate::ui::views::home::{HomeState, show_home_view};
 use crate::ui::views::library::{LibraryState, show_library_view};
+use crate::ui::views::lyrics::{LyricsViewState, show_lyrics_overlay};
 use crate::ui::views::playlist_detail::{PlaylistDetailState, show_playlist_detail_view};
-use crate::ui::views::profile::{ProfileState, ProfileTabData, show_profile_view};
+use crate::ui::views::profile::{
+    ProfileSidebarData, ProfileState, ProfileTabData, show_profile_view,
+};
 use crate::ui::views::queue_drawer::show_queue_drawer;
 use crate::ui::views::search::{SearchState, show_search_view};
 use crate::ui::views::settings::{SettingsState, show_settings_view};
@@ -103,6 +107,19 @@ enum AsyncEvent {
         tracks: Vec<Track>,
         playlists: Vec<Playlist>,
         reposts: Vec<StreamItem>,
+        liked_tracks: Vec<Track>,
+        followings: Vec<User>,
+    },
+    ProfileSidebarLoaded {
+        user_id: u64,
+        likes: Vec<Track>,
+        followings: Vec<User>,
+        web_profiles: Vec<WebProfile>,
+        comments: Vec<Comment>,
+    },
+    LyricsLoaded {
+        track_id: u64,
+        result: Result<Option<TrackLyrics>, String>,
     },
     PlaylistLoaded {
         playlist_id: u64,
@@ -173,11 +190,19 @@ pub struct SoundCloudApp {
     track_detail: TrackDetailState,
     profile: ProfileState,
     profile_tab_cache: HashMap<(u64, ProfileTab), ProfileTabData>,
+    profile_sidebar_cache: HashMap<u64, ProfileSidebarData>,
     playlist_detail: PlaylistDetailState,
     settings: SettingsState,
     notifications: Vec<NotificationActivity>,
     notifications_loading: bool,
     update_state: UpdateState,
+
+    // Immersive Lyrics Mode ("Now Playing")
+    lyrics_open: bool,
+    lyrics_spring: Spring,
+    lyrics_cache: HashMap<u64, LyricsLoadState>,
+    lyrics_offset_secs: f64,
+    lyrics_view_state: LyricsViewState,
 
     // Playback & Queue
     queue: Vec<Track>,
@@ -292,11 +317,17 @@ impl SoundCloudApp {
             track_detail: TrackDetailState::default(),
             profile: ProfileState::default(),
             profile_tab_cache: HashMap::new(),
+            profile_sidebar_cache: HashMap::new(),
             playlist_detail: PlaylistDetailState::default(),
             settings: SettingsState::new(),
             notifications: Vec::new(),
             notifications_loading: false,
             update_state: UpdateState::Idle,
+            lyrics_open: false,
+            lyrics_spring: Spring::new(0.0),
+            lyrics_cache: HashMap::new(),
+            lyrics_offset_secs: 0.0,
+            lyrics_view_state: LyricsViewState::default(),
             queue: Vec::new(),
             queue_index: None,
             active_playlist_key: None,
@@ -579,6 +610,7 @@ impl SoundCloudApp {
     }
 
     fn set_route(&mut self, next: Route, push_history: bool) {
+        self.lyrics_open = false;
         if self.route != next {
             let subtab_only = is_subtab_switch(&self.route, &next);
             if push_history {
@@ -615,16 +647,63 @@ impl SoundCloudApp {
                     cached_tabs.insert(*cached_tab, data.clone());
                 }
             }
+            let cached_sidebar = self.profile_sidebar_cache.get(&uid).cloned();
+            let need_sidebar = cached_sidebar.is_none();
+            let mut sidebar = cached_sidebar.unwrap_or_default();
+            if need_sidebar {
+                sidebar.loading = true;
+            }
             self.profile = ProfileState {
                 user_id: uid,
                 user: initial_user,
                 tabs: cached_tabs,
                 loading_tabs: HashSet::new(),
+                sidebar,
             };
             self.spawn_load_profile_user(uid);
+            if need_sidebar {
+                self.spawn_load_profile_sidebar(uid);
+            }
         } else if self.profile.user.is_none() && initial_user.is_some() {
             self.profile.user = initial_user;
         }
+    }
+
+    fn ensure_lyrics_loaded_for_current(&mut self, force: bool) {
+        let Some(track) = self.current_track().cloned() else {
+            return;
+        };
+        let tid = track.id;
+        if !force {
+            if let Some(existing) = self.lyrics_cache.get(&tid) {
+                if !matches!(existing, LyricsLoadState::Error(_)) {
+                    return;
+                }
+            }
+        }
+        if self.lyrics_cache.len() > 80 {
+            self.lyrics_cache.clear();
+        }
+        self.lyrics_cache.insert(tid, LyricsLoadState::Loading);
+
+        let proxy = self.config.proxy.clone();
+        let socks = self.vpn.active_socks_url();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+
+        self.rt.spawn(async move {
+            let result = match updater::build_updater_http_client(&proxy, socks.as_deref()) {
+                Ok(http) => lyrics::fetch_lyrics_for_track(&http, &track)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(AsyncEvent::LyricsLoaded {
+                track_id: tid,
+                result,
+            });
+            Self::wake(&waker);
+        });
     }
 
     fn ensure_profile_tab_loaded(&mut self, uid: u64, tab: ProfileTab) {
@@ -878,12 +957,16 @@ impl SoundCloudApp {
                     tracks,
                     playlists,
                     reposts,
+                    liked_tracks,
+                    followings,
                 } => {
                     let data = ProfileTabData {
                         all_items,
                         tracks,
                         playlists,
                         reposts,
+                        liked_tracks,
+                        followings,
                     };
                     if self.profile_tab_cache.len() > 80 {
                         self.profile_tab_cache.clear();
@@ -893,6 +976,67 @@ impl SoundCloudApp {
                         self.profile.loading_tabs.remove(&tab);
                         self.profile.tabs.insert(tab, data);
                     }
+                }
+                AsyncEvent::ProfileSidebarLoaded {
+                    user_id,
+                    likes,
+                    followings,
+                    web_profiles,
+                    comments,
+                } => {
+                    let sb = ProfileSidebarData {
+                        likes: likes.clone(),
+                        followings: followings.clone(),
+                        web_profiles,
+                        comments,
+                        loading: false,
+                    };
+                    if self.profile_sidebar_cache.len() > 40 {
+                        self.profile_sidebar_cache.clear();
+                    }
+                    self.profile_sidebar_cache.insert(user_id, sb.clone());
+
+                    // Pre-warm Likes & Following tab caches so switching to them is instant
+                    if !likes.is_empty()
+                        && !self.profile_tab_cache.contains_key(&(user_id, ProfileTab::Likes))
+                    {
+                        let d = ProfileTabData {
+                            liked_tracks: likes,
+                            ..Default::default()
+                        };
+                        self.profile_tab_cache
+                            .insert((user_id, ProfileTab::Likes), d.clone());
+                        if self.profile.user_id == user_id {
+                            self.profile.tabs.entry(ProfileTab::Likes).or_insert(d);
+                        }
+                    }
+                    if !followings.is_empty()
+                        && !self
+                            .profile_tab_cache
+                            .contains_key(&(user_id, ProfileTab::Following))
+                    {
+                        let d = ProfileTabData {
+                            followings,
+                            ..Default::default()
+                        };
+                        self.profile_tab_cache
+                            .insert((user_id, ProfileTab::Following), d.clone());
+                        if self.profile.user_id == user_id {
+                            self.profile.tabs.entry(ProfileTab::Following).or_insert(d);
+                        }
+                    }
+
+                    if self.profile.user_id == user_id {
+                        self.profile.sidebar = sb;
+                    }
+                }
+                AsyncEvent::LyricsLoaded { track_id, result } => {
+                    let state = match result {
+                        Ok(Some(tl)) => LyricsLoadState::Ready(tl),
+                        Ok(None) => LyricsLoadState::NotFound,
+                        Err(e) => LyricsLoadState::Error(e),
+                    };
+                    self.lyrics_cache.insert(track_id, state);
                 }
                 AsyncEvent::PlaylistLoaded {
                     playlist_id,
@@ -1200,6 +1344,30 @@ impl SoundCloudApp {
                 }
                 AppAction::ToggleQueueDrawer => {
                     self.queue_drawer_open = !self.queue_drawer_open;
+                }
+                AppAction::ToggleLyricsMode => {
+                    self.lyrics_open = !self.lyrics_open;
+                    if self.lyrics_open {
+                        self.ensure_lyrics_loaded_for_current(false);
+                    }
+                }
+                AppAction::CloseLyricsMode => {
+                    self.lyrics_open = false;
+                }
+                AppAction::RetryLyrics => {
+                    self.ensure_lyrics_loaded_for_current(true);
+                }
+                AppAction::AdjustLyricsOffset(delta) => {
+                    self.lyrics_offset_secs = (self.lyrics_offset_secs + delta).clamp(-15.0, 15.0);
+                    if self.lyrics_offset_secs.abs() < 0.05 {
+                        self.lyrics_offset_secs = 0.0;
+                    }
+                }
+                AppAction::RemoveSearchHistoryItem(query) => {
+                    self.config.remove_search_history(&query);
+                }
+                AppAction::ClearSearchHistory => {
+                    self.config.clear_search_history();
                 }
                 AppAction::AddToQueue(track) => {
                     let title = track.title.clone();
@@ -1707,6 +1875,7 @@ impl SoundCloudApp {
                     self.feed = FeedState::default();
                     self.library = LibraryState::default();
                     self.profile_tab_cache.clear();
+                    self.profile_sidebar_cache.clear();
                     self.push_toast(ctx, i18n.t("Вы вышли из аккаунта", "Signed out"), false);
                 }
                 AppAction::RefreshClientId => {
@@ -1996,6 +2165,7 @@ impl SoundCloudApp {
         };
         self.queue_index = Some(idx);
         self.last_playback_error = None;
+        self.lyrics_offset_secs = 0.0;
         self.audio.play_track(
             track.clone(),
             self.config.audio_quality,
@@ -2006,6 +2176,9 @@ impl SoundCloudApp {
             0.0,
             track.effective_duration_ms() as f64 / 1000.0,
         );
+        if self.lyrics_open {
+            self.ensure_lyrics_loaded_for_current(false);
+        }
     }
 
     fn advance_track(&mut self, manual_skip: bool) {
@@ -2092,6 +2265,10 @@ impl SoundCloudApp {
             return;
         }
 
+        if ctx.input.key_once(Key::Escape) && self.lyrics_open {
+            actions.push(AppAction::CloseLyricsMode);
+            return;
+        }
         if ctx.input.key_once(Key::Space) {
             actions.push(AppAction::TogglePlayPause);
         }
@@ -2407,6 +2584,8 @@ impl SoundCloudApp {
             let mut tracks = Vec::new();
             let mut playlists = Vec::new();
             let mut reposts = Vec::new();
+            let mut liked_tracks = Vec::new();
+            let mut followings = Vec::new();
 
             match tab {
                 ProfileTab::All => {
@@ -2451,6 +2630,20 @@ impl SoundCloudApp {
                         .map(|c| c.collection)
                         .unwrap_or_default();
                 }
+                ProfileTab::Likes => {
+                    liked_tracks = client
+                        .get_user_likes(user_id, None)
+                        .await
+                        .map(|c| c.collection.into_iter().filter_map(|i| i.track).collect())
+                        .unwrap_or_default();
+                }
+                ProfileTab::Following => {
+                    followings = client
+                        .get_user_followings(user_id, None)
+                        .await
+                        .map(|c| c.collection)
+                        .unwrap_or_default();
+                }
             }
 
             let _ = tx.send(AsyncEvent::ProfileTabLoaded {
@@ -2460,6 +2653,36 @@ impl SoundCloudApp {
                 tracks,
                 playlists,
                 reposts,
+                liked_tracks,
+                followings,
+            });
+            Self::wake(&waker);
+        });
+    }
+
+    fn spawn_load_profile_sidebar(&self, user_id: u64) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let (likes_r, follow_r, web_r, comments_r) = tokio::join!(
+                client.get_user_likes(user_id, None),
+                client.get_user_followings(user_id, None),
+                client.get_user_web_profiles(user_id),
+                client.get_user_comments(user_id),
+            );
+            let likes: Vec<Track> = likes_r
+                .map(|c| c.collection.into_iter().filter_map(|i| i.track).collect())
+                .unwrap_or_default();
+            let followings: Vec<User> = follow_r.map(|c| c.collection).unwrap_or_default();
+            let web_profiles: Vec<WebProfile> = web_r.unwrap_or_default();
+            let comments: Vec<Comment> = comments_r.map(|c| c.collection).unwrap_or_default();
+            let _ = tx.send(AsyncEvent::ProfileSidebarLoaded {
+                user_id,
+                likes,
+                followings,
+                web_profiles,
+                comments,
             });
             Self::wake(&waker);
         });
@@ -2729,6 +2952,19 @@ impl rust_glass::App for SoundCloudApp {
 
         // 5. Main Scrollable Content Region with smooth view cross-fade + 12px slide-up transition!
         //    (Sub-tab switches in Profile & Library keep the full page stationary and only fade inner body.)
+        let lyrics_target = if self.lyrics_open { 1.0 } else { 0.0 };
+        if self.config.smooth_animations {
+            if self
+                .lyrics_spring
+                .step(lyrics_target, ctx.tuning(Tuning::new(0.32, 0.90)), ctx.dt)
+            {
+                ctx.request_repaint();
+            }
+        } else {
+            self.lyrics_spring = Spring::new(lyrics_target);
+        }
+        let lyrics_presence = self.lyrics_spring.value.clamp(0.0, 1.0);
+
         if self.route_spring.step(1.0, ctx.tuning(Tuning::new(0.24, 0.92)), ctx.dt) {
             ctx.request_repaint();
         }
@@ -2763,6 +2999,7 @@ impl rust_glass::App for SoundCloudApp {
         let is_auth = self.client.is_authenticated();
         let my_user_id = self.me.as_ref().map(|u| u.id);
 
+        if lyrics_presence < 0.995 {
         region(ctx, "sc_main_region", content_rect, |ui| {
             ui.opacity = route_t;
             ScrollArea::new()
@@ -3117,12 +3354,43 @@ impl rust_glass::App for SoundCloudApp {
                     });
                 });
         });
+        }
+
+        // 5b. Full-viewport Apple-Music-style Immersive Lyrics Mode ("Now Playing")
+        if lyrics_presence > 0.01 {
+            let cur_reposted = cur_tid
+                .map(|id| self.reposted_tracks.contains(&id))
+                .unwrap_or(false);
+            let cur_lyrics = cur_tid.and_then(|id| self.lyrics_cache.get(&id));
+            show_lyrics_overlay(
+                ctx,
+                lyrics_presence,
+                cur_track_clone.as_ref(),
+                cur_lyrics,
+                snap.position_secs,
+                is_playing,
+                snap.bass_level,
+                snap.beat_pulse,
+                self.config.reactive_background,
+                active_palette,
+                cur_liked,
+                cur_reposted,
+                self.lyrics_offset_secs,
+                &mut self.lyrics_view_state,
+                &pal,
+                i18n,
+                &mut self.assets,
+                &mut self.images,
+                &mut actions,
+            );
+        }
 
         // 6. Floating Smoked Liquid Glass Top Header Bar + Custom Pill Window Controls
         show_navbar(
             ctx,
             &self.route,
             &mut self.search_input,
+            &self.config.search_history,
             &mut self.focus_search_requested,
             self.me.as_ref(),
             self.in_app_auth.is_some(),
@@ -3147,6 +3415,7 @@ impl rust_glass::App for SoundCloudApp {
             self.repeat,
             self.config.volume,
             self.config.muted,
+            self.lyrics_open,
             self.queue_drawer_open,
             self.queue.len(),
             &pal,
@@ -3444,15 +3713,16 @@ impl rust_glass::App for SoundCloudApp {
             || matches!(self.update_state, UpdateState::Downloading { .. });
         let has_live_waveform = matches!(
             self.route,
-            Route::Feed | Route::Search | Route::TrackDetail(_)
+            Route::Feed | Route::Search | Route::TrackDetail(_) | Route::Profile(_, _)
         );
+        let has_live_lyrics = self.lyrics_open || lyrics_presence > 0.01;
 
         if needs_spinner && focused {
             ctx.request_repaint();
         } else if is_playing {
             if !focused {
                 ctx.request_repaint_after(Duration::from_secs(1));
-            } else if has_live_waveform || self.config.reactive_background {
+            } else if has_live_lyrics || has_live_waveform || self.config.reactive_background {
                 // Full native monitor refresh rate while actively viewing/listening
                 ctx.request_repaint();
             } else {

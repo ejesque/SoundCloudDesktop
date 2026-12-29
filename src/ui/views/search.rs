@@ -1,4 +1,5 @@
 use crate::api::endpoints::{SearchCategory, SearchDurationFilter, SearchTimeFilter};
+use crate::assets::{FULL_UV, Icon as AppIcon};
 use crate::models::{SearchResultItem, Track};
 use crate::ui::actions::AppAction;
 use crate::ui::components::{
@@ -6,8 +7,8 @@ use crate::ui::components::{
     show_stream_track_card, show_user_card, static_text,
 };
 use crate::ui::theme::{
-    SC_ORANGE, SC_ORANGE_HOVER, SoundCloudPalette, hairline_divider, style_body, style_body_bold,
-    style_display, style_small, style_small_bold,
+    SC_ORANGE, SC_ORANGE_HOVER, SoundCloudPalette, hairline_divider, rgba8, style_body,
+    style_body_bold, style_display, style_small, style_small_bold,
 };
 use rust_glass::prelude::*;
 
@@ -58,27 +59,110 @@ pub fn show_search_view(
     hairline_divider(ui, ctx.pal);
     ui.space(16.0);
 
-    if state.query.is_empty() && !history.is_empty() {
-        static_text(
-            ui,
-            ctx.i18n.t("Недавние запросы", "Recent searches"),
-            style_body_bold(),
-            ctx.pal.text_secondary,
-        );
+    if !history.is_empty() {
+        let hdr_w = ui.available_width();
+        let hdr_r = ui.allocate(vec2(hdr_w, 24.0));
+        ui.row_in_rect("search_history_hdr", hdr_r, |ui| {
+            static_text(
+                ui,
+                ctx.i18n.t("История поиска", "Recent searches"),
+                style_small_bold(),
+                ctx.pal.text_muted,
+            );
+            ui.spacer();
+            if clickable_text(
+                ui,
+                ctx.i18n.t("Очистить историю", "Clear history"),
+                style_small(),
+                ctx.pal.text_muted,
+                Some(SC_ORANGE),
+                false,
+            )
+            .clicked
+            {
+                actions.push(AppAction::ClearSearchHistory);
+            }
+        });
         ui.space(8.0);
+        let x_ic = ctx.assets.icon_id(ui.ctx, AppIcon::X);
+        let max_chips = if state.query.is_empty() { 10 } else { 6 };
         ui.horizontal(|ui| {
-            ui.spacing = 14.0;
-            for q in history {
-                if clickable_text(
-                    ui,
-                    q,
-                    style_body(),
-                    ctx.pal.text_primary,
-                    Some(SC_ORANGE),
-                    true,
-                )
-                .clicked
+            ui.spacing = 8.0;
+            let mut used_w = 0.0_f32;
+            let limit_w = hdr_w;
+            for (idx, q) in history.iter().take(max_chips).enumerate() {
+                let lbl = ui.layout_text(q, &style_small().truncate(160.0));
+                let chip_w = (lbl.size.x + 36.0).min(200.0);
+                if used_w > 0.0 && used_w + chip_w > limit_w {
+                    break;
+                }
+                used_w += chip_w + 8.0;
+
+                let is_cur = q.eq_ignore_ascii_case(state.query.trim());
+                let chip_rect = ui.allocate(vec2(chip_w, 28.0));
+                let del_r = Rect::from_center_size(
+                    vec2(chip_rect.max.x - 13.0, chip_rect.center().y),
+                    Vec2::splat(18.0),
+                );
+                let main_r = Rect {
+                    min: chip_rect.min,
+                    max: vec2(del_r.min.x - 2.0, chip_rect.max.y),
+                };
+                let main_resp =
+                    ui.interact(ui.make_id(("sh_chip", idx)), main_r, Sense::Click);
+                let del_resp =
+                    ui.interact(ui.make_id(("sh_chip_x", idx)), del_r, Sense::Click);
+                if main_resp.hovered || del_resp.hovered {
+                    ui.ctx.set_cursor_pointer();
+                }
+                let hov = ui.ctx.animate_bool(
+                    ui.make_id(("sh_chip_hov", idx)),
+                    main_resp.hovered || del_resp.hovered,
+                    Tuning::SNAP,
+                );
+                let bg = if is_cur {
+                    SC_ORANGE.alpha(0.18)
+                } else if ctx.pal.is_dark {
+                    rgba8(255, 255, 255, 14).lerp(rgba8(255, 255, 255, 28), hov)
+                } else {
+                    rgba8(0, 0, 0, 12).lerp(rgba8(0, 0, 0, 22), hov)
+                };
+                let border = if is_cur {
+                    SC_ORANGE.alpha(0.45)
+                } else {
+                    ctx.pal.divider
+                };
                 {
+                    let mut p = ui.painter();
+                    p.fill(chip_rect, Corner::Capsule, bg);
+                    p.stroke(chip_rect, Corner::Capsule, 1.0, border);
+                    p.text(
+                        vec2(
+                            chip_rect.min.x + 12.0,
+                            chip_rect.center().y - lbl.size.y * 0.5,
+                        ),
+                        &lbl,
+                        if is_cur {
+                            SC_ORANGE
+                        } else {
+                            ctx.pal.text_secondary.lerp(ctx.pal.text_primary, hov)
+                        },
+                    );
+                    p.image(
+                        Rect::from_center_size(del_r.center(), Vec2::splat(10.0)),
+                        0.0,
+                        x_ic,
+                        FULL_UV,
+                        if del_resp.hovered {
+                            SC_ORANGE
+                        } else {
+                            ctx.pal.text_muted
+                        },
+                    );
+                }
+                if del_resp.clicked {
+                    actions.push(AppAction::RemoveSearchHistoryItem(q.clone()));
+                } else if main_resp.clicked {
                     actions.push(AppAction::SubmitSearch {
                         query: q.clone(),
                         category: state.category,
@@ -88,7 +172,7 @@ pub fn show_search_view(
                 }
             }
         });
-        ui.space(18.0);
+        ui.space(16.0);
     }
 
     let total_w = ui.available_width();

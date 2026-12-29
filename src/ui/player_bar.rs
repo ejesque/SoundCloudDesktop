@@ -32,6 +32,7 @@ pub fn show_player_bar(
     repeat: RepeatMode,
     volume: f32,
     muted: bool,
+    lyrics_open: bool,
     queue_open: bool,
     queue_len: usize,
     pal: &SoundCloudPalette,
@@ -327,6 +328,35 @@ pub fn show_player_bar(
                         style_small(),
                         pal.text_muted,
                     );
+                }
+
+                // Icon-only Lyrics mode toggle button
+                if icon_button_png(
+                    ui,
+                    assets,
+                    AppIcon::Lyrics,
+                    Vec2::splat(30.0),
+                    16.0,
+                    if lyrics_open {
+                        SC_ORANGE
+                    } else {
+                        pal.text_secondary
+                    },
+                    if lyrics_open {
+                        SC_ORANGE
+                    } else {
+                        pal.text_primary
+                    },
+                    if lyrics_open {
+                        SC_ORANGE.alpha(0.18)
+                    } else {
+                        pal.surface_hover
+                    },
+                    true,
+                )
+                .clicked
+                {
+                    actions.push(AppAction::ToggleLyricsMode);
                 }
 
                 // Queue toggle pill

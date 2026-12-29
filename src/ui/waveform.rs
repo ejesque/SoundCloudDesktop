@@ -14,27 +14,20 @@ struct PlayheadSmooth {
     progress: f32,
 }
 
-/// Computes pixel intervals `(played_slice, unplayed_slice)` for a single waveform bar
-/// `[x, x + bar_w]` against a continuous pixel playhead `play_x`.
+/// Computes smooth orange fill opacity (`0.0..=1.0`) for a waveform bar centered at `bar_center_x`
+/// against a continuous pixel playhead `play_x`, gliding smoothly over `fade_span` pixels
+/// (zero height stretching, pure silky opacity fill).
 #[inline]
-pub(crate) fn split_bar_at_playhead(
-    x: f32,
-    bar_w: f32,
-    play_x: f32,
-) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
-    let bar_end = x + bar_w;
-    if play_x <= x + 0.01 {
-        (None, Some((x, bar_end)))
-    } else if play_x >= bar_end - 0.01 {
-        (Some((x, bar_end)), None)
-    } else {
-        (Some((x, play_x)), Some((play_x, bar_end)))
-    }
+pub(crate) fn bar_fill_opacity(bar_center_x: f32, play_x: f32, fade_span: f32) -> f32 {
+    let half = (fade_span * 0.5).max(0.5);
+    let raw = ((play_x - (bar_center_x - half)) / (half * 2.0)).clamp(0.0, 1.0);
+    // Smoothstep S-curve for buttery opacity transition
+    raw * raw * (3.0 - 2.0 * raw)
 }
 
 /// High-FPS GPU-painted SoundCloud interactive waveform using `rust_glass::Painter`:
-/// mirrored reflection, silky continuous pixel-by-pixel orange fill, real-time level pulse,
-/// smooth hover seek hairline, crisp smoked glass 13px timestamp pill, and timed comment dots.
+/// mirrored reflection, static true-amplitude bars (no beat stretching), silky opacity
+/// fill across the continuous playhead, smooth hover seek hairline, and timed comment dots.
 #[allow(clippy::too_many_arguments)]
 pub fn show_waveform(
     ui: &mut Ui,
@@ -44,7 +37,7 @@ pub fn show_waveform(
     duration_secs: f64,
     is_active_track: bool,
     is_playing: bool,
-    audio_level: f32,
+    _audio_level: f32,
     height: f32,
     style: WaveformStyle,
     pal: &SoundCloudPalette,
@@ -186,111 +179,89 @@ pub fn show_waveform(
     let play_x = r.min.x + (active_progress as f32) * r.width();
     let hover_x = hover_frac.map(|hf| r.min.x + (hf as f32) * r.width());
 
+    let fade_span = (step * 2.6).max(6.0);
+
     for i in 0..bar_count {
         let frac = i as f64 / bar_count as f64;
         let x = r.min.x + i as f32 * step;
         let bar_end = x + bar_w;
+        let bar_center_x = x + bar_w * 0.5;
 
-        let mut norm = if let Some(s) = samples {
+        let norm = if let Some(s) = samples {
             let s_idx = ((frac * s.len() as f64) as usize).min(s.len() - 1);
             (s[s_idx] as f32 / max_sample).clamp(0.08, 1.0)
         } else {
             deterministic_wave_height(track_id, i, bar_count)
         };
 
-        if is_active_track && is_playing {
-            let dist = (frac - active_progress).abs();
-            if dist < 0.015 {
-                let boost = (1.0 - (dist / 0.015) as f32) * audio_level * 0.22;
-                norm = (norm + boost).min(1.0);
-            }
-        }
-
         let top_h = (norm * max_top_h).max(2.0);
         let bot_h = (norm * max_bot_h * 0.80).max(1.5);
-        let top_y0 = baseline_y - top_h;
-        let top_y1 = baseline_y - 0.6;
-        let bot_y0 = baseline_y + 1.2;
-        let bot_y1 = baseline_y + 1.2 + bot_h;
+        let top_rect = Rect {
+            min: vec2(x, baseline_y - top_h),
+            max: vec2(bar_end, baseline_y - 0.6),
+        };
+        let bot_rect = Rect {
+            min: vec2(x, baseline_y + 1.2),
+            max: vec2(bar_end, baseline_y + 1.2 + bot_h),
+        };
 
-        let (played_slice, unplayed_slice) = split_bar_at_playhead(x, bar_w, play_x);
-        let is_split = played_slice.is_some() && unplayed_slice.is_some();
+        let fill_t = if is_active_track && active_progress > 0.0001 {
+            bar_fill_opacity(bar_center_x, play_x, fade_span)
+        } else {
+            0.0
+        };
 
-        if let Some((sx0, sx1)) = played_slice {
-            let in_hover_preview = hover_x
-                .map(|hx| hx < play_x && sx1 > hx)
-                .unwrap_or(false);
-            let top_col = if in_hover_preview {
-                SC_ORANGE.lerp(SC_ORANGE_HOVER, hover_alpha)
-            } else {
-                SC_ORANGE
-            };
-            let corner = if is_split {
-                let rad = (sx1 - sx0).min(1.0);
-                Corner::Each([rad, 0.0, 0.0, rad])
-            } else {
-                Corner::Radius(1.0)
-            };
-            painter.fill(
-                Rect {
-                    min: vec2(sx0, top_y0),
-                    max: vec2(sx1, top_y1),
-                },
-                corner,
-                top_col,
-            );
+        let in_fwd_hover = hover_x
+            .map(|hx| hx >= play_x && bar_center_x >= play_x && bar_center_x <= hx)
+            .unwrap_or(false);
+        let in_back_hover = hover_x
+            .map(|hx| hx < play_x && bar_center_x >= hx && bar_center_x <= play_x)
+            .unwrap_or(false);
+
+        let base_top = if in_fwd_hover {
+            unplayed_col.lerp(hover_preview_top, hover_alpha)
+        } else {
+            unplayed_col
+        };
+        let played_top = if in_back_hover {
+            SC_ORANGE.lerp(SC_ORANGE_HOVER, hover_alpha)
+        } else {
+            SC_ORANGE
+        };
+
+        if fill_t >= 0.999 {
+            painter.fill(top_rect, Corner::Radius(1.0), played_top);
             if style == WaveformStyle::Mirrored {
-                painter.fill(
-                    Rect {
-                        min: vec2(sx0, bot_y0),
-                        max: vec2(sx1, bot_y1),
-                    },
-                    corner,
-                    pal.wave_played_reflect,
-                );
+                painter.fill(bot_rect, Corner::Radius(1.0), pal.wave_played_reflect);
             }
-        }
-
-        if let Some((sx0, sx1)) = unplayed_slice {
-            let in_hover_preview = hover_x
-                .map(|hx| hx >= play_x && sx0 < hx)
-                .unwrap_or(false);
-            let top_col = if in_hover_preview {
-                unplayed_col.lerp(hover_preview_top, hover_alpha)
-            } else {
-                unplayed_col
-            };
-            let corner = if is_split {
-                let rad = (sx1 - sx0).min(1.0);
-                Corner::Each([0.0, rad, rad, 0.0])
-            } else {
-                Corner::Radius(1.0)
-            };
-            painter.fill(
-                Rect {
-                    min: vec2(sx0, top_y0),
-                    max: vec2(sx1, top_y1),
-                },
-                corner,
-                top_col,
-            );
+        } else if fill_t <= 0.001 {
+            painter.fill(top_rect, Corner::Radius(1.0), base_top);
             if style == WaveformStyle::Mirrored {
-                let bot_col = if in_hover_preview {
+                let base_bot = if in_fwd_hover {
                     unplayed_reflect.lerp(hover_preview_bot, hover_alpha)
                 } else {
                     unplayed_reflect
                 };
+                painter.fill(bot_rect, Corner::Radius(1.0), base_bot);
+            }
+        } else {
+            // Smooth opacity overlay fade as playhead passes through this bar
+            painter.fill(top_rect, Corner::Radius(1.0), base_top);
+            painter.fill(top_rect, Corner::Radius(1.0), played_top.alpha(fill_t));
+            if style == WaveformStyle::Mirrored {
+                let base_bot = if in_fwd_hover {
+                    unplayed_reflect.lerp(hover_preview_bot, hover_alpha)
+                } else {
+                    unplayed_reflect
+                };
+                painter.fill(bot_rect, Corner::Radius(1.0), base_bot);
                 painter.fill(
-                    Rect {
-                        min: vec2(sx0, bot_y0),
-                        max: vec2(sx1, bot_y1),
-                    },
-                    corner,
-                    bot_col,
+                    bot_rect,
+                    Corner::Radius(1.0),
+                    pal.wave_played_reflect.alpha(fill_t),
                 );
             }
         }
-        let _ = bar_end;
     }
 
     // Subtle timed comment markers along baseline
@@ -378,20 +349,17 @@ fn deterministic_wave_height(track_id: u64, idx: usize, total: usize) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::split_bar_at_playhead;
+    use super::bar_fill_opacity;
 
     #[test]
-    fn splits_straddling_bar_cleanly_at_continuous_playhead() {
-        // Before playhead -> fully played
-        assert_eq!(split_bar_at_playhead(10.0, 2.4, 20.0), (Some((10.0, 12.4)), None));
-        // After playhead -> fully unplayed
-        assert_eq!(split_bar_at_playhead(10.0, 2.4, 5.0), (None, Some((10.0, 12.4))));
-        // Exactly at bar start -> unplayed
-        assert_eq!(split_bar_at_playhead(10.0, 2.4, 10.0), (None, Some((10.0, 12.4))));
-        // Straddling -> split cleanly into left orange + right unplayed slices
-        assert_eq!(
-            split_bar_at_playhead(10.0, 2.4, 11.1),
-            (Some((10.0, 11.1)), Some((11.1, 12.4)))
-        );
+    fn bar_fill_opacity_glides_smoothly_across_playhead() {
+        assert_eq!(bar_fill_opacity(10.0, 30.0, 10.0), 1.0);
+        assert_eq!(bar_fill_opacity(30.0, 10.0, 10.0), 0.0);
+        let mid = bar_fill_opacity(20.0, 20.0, 10.0);
+        assert!((mid - 0.5).abs() < 1e-4, "expected 0.5 at playhead center, got {mid}");
+        let left_edge = bar_fill_opacity(17.5, 20.0, 10.0);
+        let right_edge = bar_fill_opacity(22.5, 20.0, 10.0);
+        assert!(left_edge > 0.5 && left_edge < 1.0);
+        assert!(right_edge > 0.0 && right_edge < 0.5);
     }
 }

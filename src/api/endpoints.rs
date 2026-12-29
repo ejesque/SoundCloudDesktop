@@ -591,6 +591,30 @@ impl SoundCloudClient {
         .await
     }
 
+    /// Official SoundCloud User Web Profiles (social/website links shown in the profile sidebar).
+    pub async fn get_user_web_profiles(&self, user_id: u64) -> Result<Vec<WebProfile>> {
+        let primary = format!("/users/soundcloud:users:{}/web-profiles", user_id);
+        match self.api_get_json::<Vec<WebProfile>>(&primary, &[]).await {
+            Ok(list) => Ok(list),
+            Err(_) => {
+                let fallback = format!("/users/{}/web-profiles", user_id);
+                self.api_get_json::<Vec<WebProfile>>(&fallback, &[]).await
+            }
+        }
+    }
+
+    /// Recent comments authored by a SoundCloud user (displayed in the profile sidebar).
+    pub async fn get_user_comments(&self, user_id: u64) -> Result<CollectionResponse<Comment>> {
+        self.api_get_json(
+            &format!("/users/{}/comments", user_id),
+            &[
+                ("limit", "8".to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ],
+        )
+        .await
+    }
+
     pub async fn get_play_history(&self) -> Result<CollectionResponse<PlayHistoryItem>> {
         self.api_get_json(
             "/me/play-history/tracks",
