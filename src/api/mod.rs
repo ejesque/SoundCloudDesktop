@@ -308,7 +308,8 @@ impl SoundCloudClient {
         let mut url = url::Url::parse(&format!("{}{}", API_V2_BASE, path))?;
         url.query_pairs_mut()
             .append_pair("client_id", &cid)
-            .append_pair("app_version", &self.app_version());
+            .append_pair("app_version", &self.app_version())
+            .append_pair("app_locale", "en");
         let resp = self.apply_auth(self.http().post(url)).json(body).send().await?;
         if !resp.status().is_success() {
             let status = resp.status();
@@ -316,6 +317,65 @@ impl SoundCloudClient {
             return Err(anyhow!("POST {} failed ({}): {}", path, status, text));
         }
         Ok(resp.json().await?)
+    }
+
+    /// Sends an authenticated POST JSON payload to SoundCloud API v2 expecting any 2xx response
+    /// (including `201 Created` and `204 No Content` with an empty body).
+    pub async fn api_post_json_empty<B: serde::Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<reqwest::StatusCode> {
+        if !self.is_authenticated() {
+            return Err(anyhow!("Sign in required for this action"));
+        }
+        let mut cid = self.ensure_client_id().await?;
+        for attempt in 1..=2 {
+            let mut url = url::Url::parse(&format!("{}{}", API_V2_BASE, path))?;
+            url.query_pairs_mut()
+                .append_pair("client_id", &cid)
+                .append_pair("app_version", &self.app_version())
+                .append_pair("app_locale", "en");
+            let resp = self
+                .apply_auth(self.http().post(url))
+                .json(body)
+                .send()
+                .await?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 1 {
+                if let Ok(new_cid) = self.refresh_client_id().await {
+                    cid = new_cid;
+                    continue;
+                }
+            }
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                let snippet: String = text.chars().take(200).collect();
+                return Err(anyhow!("POST {} failed ({}): {}", path, status, snippet));
+            }
+            return Ok(status);
+        }
+        Err(anyhow!("POST {} failed after retry", path))
+    }
+
+    /// Sends official playback telemetry events to SoundCloud's `eventlogger.soundcloud.com/v2/events`.
+    pub async fn post_eventlogger_json<B: serde::Serialize>(&self, body: &B) -> Result<()> {
+        let cid = self.ensure_client_id().await?;
+        let mut url = url::Url::parse("https://eventlogger.soundcloud.com/v2/events")?;
+        url.query_pairs_mut()
+            .append_pair("client_id", &cid)
+            .append_pair("app_version", &self.app_version())
+            .append_pair("app_locale", "en");
+        let resp = self
+            .apply_auth(self.http().post(url))
+            .json(body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            return Err(anyhow!("EventLogger POST returned {}", status));
+        }
+        Ok(())
     }
 
     pub async fn api_put_json<B: serde::Serialize, T: serde::de::DeserializeOwned>(

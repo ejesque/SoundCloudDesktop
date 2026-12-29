@@ -111,8 +111,8 @@ fn derive_cover_colors(active_palette: Option<[Color; 3]>) -> (Color, Color, Col
 /// Full-viewport Apple-Music-style immersive Now Playing & Synced Lyrics Mode.
 /// - Clean crisp FFT spectrum visualizer placed gracefully below the cover art & track title.
 /// - Large smooth word-by-word blooming lyrics highlighted in the cover art's exact color.
-/// - Animated 3-note musical interlude indicator (`♫ ♫ ♫`) during instrumental gaps & pauses.
-/// - Letter-by-letter scatter + GPU blur dissolve fading completely to 0.0 on finished lines.
+/// - Animated 3-note musical interlude indicator (`♫ ♫ ♫`) during instrumental gaps & outro.
+/// - Past sung lines smoothly fade down to 0% opacity (reappearing cleanly on hover or scroll).
 /// - Automatic duration-ratio tempo sync for slowed & sped-up tracks.
 /// - Smoothly auto-centers artwork + wrapped title + clean spectrum when lyrics are unavailable.
 #[allow(clippy::too_many_arguments)]
@@ -851,7 +851,6 @@ fn style_lyric_base(wide: bool) -> TextStyle {
 
 struct WrappedRow {
     words: Vec<(usize, f32, f32)>,
-    row_width: f32,
     height: f32,
 }
 
@@ -870,10 +869,8 @@ fn wrap_lyric_words(
     for (idx, word) in words.iter().enumerate() {
         let w = ui.layout_text(&word.text, style).size.x;
         if !cur_row.is_empty() && x + w > max_w {
-            let rw = (x - space_w).max(1.0);
             rows.push(WrappedRow {
                 words: std::mem::take(&mut cur_row),
-                row_width: rw,
                 height: line_h,
             });
             x = 0.0;
@@ -882,29 +879,13 @@ fn wrap_lyric_words(
         x += w + space_w;
     }
     if !cur_row.is_empty() {
-        let rw = (x - space_w).max(1.0);
         rows.push(WrappedRow {
             words: cur_row,
-            row_width: rw,
             height: line_h,
         });
     }
     let total_h = (rows.len().max(1) as f32) * line_h;
     (rows, total_h)
-}
-
-/// Deterministic pseudo-random pair in `[-1.0, 1.0]` for organic per-letter scatter motion.
-fn letter_scatter_seed(line_idx: usize, word_idx: usize, char_idx: usize) -> (f32, f32) {
-    let mut h = (line_idx as u64)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add((word_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
-        .wrapping_add((char_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^= h >> 27;
-    let a = ((h & 0xFFFF) as f32 / 32767.5) - 1.0;
-    let b = (((h >> 16) & 0xFFFF) as f32 / 32767.5) - 1.0;
-    (a, b)
 }
 
 #[inline]
@@ -1218,38 +1199,38 @@ fn paint_synced_lyrics_stream(
                         edge_fade * ui.opacity,
                     );
                 } else if is_past {
-                    // Finished lines scatter LETTER-BY-LETTER slowly & far, fading smoothly all the way to 0.0!
+                    // Already-sung lines smoothly and calmly fade down to 0% opacity
+                    // (lifting smoothly back into crisp view on hover or manual scroll to seek).
                     let elapsed_done = (aligned_lyric_pos - line.end_secs).max(0.0) as f32;
-                    let flight_u = (elapsed_done / 4.2).clamp(0.0, 1.0);
-                    // Gentle silky ease-out so letters keep drifting slowly without slamming to a halt
-                    let raw_scatter = 1.0 - (1.0 - flight_u).powf(1.85);
-                    let raw_vanish = smoothstep01((elapsed_done - 0.20) / 3.85);
-
-                    let scatter = if browsing_manually {
-                        raw_scatter * 0.08 * (1.0 - hov_t)
-                    } else {
-                        raw_scatter * (1.0 - hov_t * 0.96)
-                    };
+                    let fade_out = smoothstep01((elapsed_done - 0.05) / 1.15);
                     let visibility = if browsing_manually {
                         (0.46 + hov_t * 0.48).min(0.95)
                     } else {
-                        ((1.0 - raw_vanish) * 0.78 + hov_t * 0.88).clamp(0.0, 0.95)
+                        ((1.0 - fade_out) * 0.68 + hov_t * 0.88).clamp(0.0, 0.95)
                     };
 
                     if visibility > 0.005 {
-                        paint_letter_scattered_past_line(
-                            ui,
-                            clip_rect,
-                            li,
-                            line,
-                            &m.rows,
-                            base_x,
-                            screen_y,
-                            &base_style,
-                            lyric_accent,
-                            scatter,
-                            visibility * edge_fade * ui.opacity,
-                        );
+                        let line_scale = 0.90 + 0.22 * focus_t;
+                        let scale_origin = vec2(base_x, screen_y + m.height * 0.5);
+                        let col = lyric_accent
+                            .lerp(Color::WHITE, 0.35)
+                            .alpha(visibility * edge_fade * ui.opacity);
+                        let mut row_y = screen_y;
+                        for row in &m.rows {
+                            for &(w_idx, x_off, _) in &row.words {
+                                let word = &line.words[w_idx];
+                                let layout = ui.ctx.text.layout(&word.text, &base_style);
+                                let mut p = ui.ctx.painter(ui.layer, clip_rect);
+                                p.text_scaled(
+                                    vec2(base_x + x_off, row_y),
+                                    &layout,
+                                    col,
+                                    line_scale,
+                                    scale_origin,
+                                );
+                            }
+                            row_y += row.height;
+                        }
                     }
                 } else {
                     let dist = match active_flow_idx {
@@ -1394,65 +1375,6 @@ fn paint_active_line_cover_colored_words(
                 line_scale,
                 scale_origin,
             );
-        }
-        row_y += row.height;
-    }
-}
-
-/// Disperses every finished sung line **letter-by-letter** slowly & far outward and upward
-/// with GPU per-glyph blur and smoothly fades alpha all the way down to `0.0`.
-#[allow(clippy::too_many_arguments)]
-fn paint_letter_scattered_past_line(
-    ui: &mut Ui,
-    clip_rect: Rect,
-    line_idx: usize,
-    line: &LyricLine,
-    rows: &[WrappedRow],
-    origin_x: f32,
-    origin_y: f32,
-    style: &TextStyle,
-    lyric_accent: Color,
-    scatter: f32,
-    final_alpha: f32,
-) {
-    let mut row_y = origin_y;
-    let blur_px = (scatter * 4.8).clamp(0.0, 5.0);
-    let col = lyric_accent.lerp(Color::WHITE, 0.30).alpha(final_alpha);
-
-    for row in rows {
-        let half_row = (row.row_width * 0.5).max(1.0);
-        for &(w_idx, x_off, _) in &row.words {
-            let word = &line.words[w_idx];
-            if scatter <= 0.01 {
-                let layout = ui.ctx.text.layout(&word.text, style);
-                let mut p = ui.ctx.painter(ui.layer, clip_rect);
-                p.text(vec2(origin_x + x_off, row_y), &layout, col);
-                continue;
-            }
-
-            let mut cx = x_off;
-            for (ci, ch) in word.text.chars().enumerate() {
-                let mut buf = [0u8; 4];
-                let s = ch.encode_utf8(&mut buf);
-                let ch_layout = ui.ctx.text.layout(s, style);
-                let ch_w = ch_layout.size.x;
-
-                let (sx, sy) = letter_scatter_seed(line_idx, w_idx, ci);
-                let rel_x = ((cx + ch_w * 0.5) - half_row) / half_row;
-
-                // Each individual letter drifts slowly & far outward/upward like weightless dust
-                let drift_x = (rel_x * 115.0 + sx * 82.0) * scatter;
-                let drift_y = -(26.0 + sy.abs() * 88.0 + sx.abs() * 24.0) * scatter;
-                let pos = vec2(origin_x + cx + drift_x, row_y + drift_y);
-
-                let mut p = ui.ctx.painter(ui.layer, clip_rect);
-                if blur_px > 0.12 {
-                    p.text_blurred(pos, &ch_layout, col, blur_px);
-                } else {
-                    p.text(pos, &ch_layout, col);
-                }
-                cx += ch_w;
-            }
         }
         row_y += row.height;
     }

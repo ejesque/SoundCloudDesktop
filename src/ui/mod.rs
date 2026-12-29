@@ -210,7 +210,10 @@ pub struct SoundCloudApp {
     queue: Vec<Track>,
     queue_index: Option<usize>,
     active_playlist_key: Option<String>,
+    active_context_urn: Option<String>,
     loading_playlist_key: Option<String>,
+    play_session_seq: u64,
+    play_history_reported_seq: u64,
     shuffle: bool,
     repeat: RepeatMode,
     queue_drawer_open: bool,
@@ -335,7 +338,10 @@ impl SoundCloudApp {
             queue: Vec::new(),
             queue_index: None,
             active_playlist_key: None,
+            active_context_urn: None,
             loading_playlist_key: None,
+            play_session_seq: 0,
+            play_history_reported_seq: 0,
             shuffle: false,
             repeat: RepeatMode::Off,
             queue_drawer_open: false,
@@ -1068,10 +1074,12 @@ impl SoundCloudApp {
                     }
                     match result {
                         Ok(pl) => {
+                            let ctx_urn = playlist_context_urn(&pl);
                             let playable: Vec<Track> =
                                 pl.tracks.into_iter().filter(|t| !t.is_stub()).collect();
                             if !playable.is_empty() {
                                 self.active_playlist_key = Some(playlist_key);
+                                self.active_context_urn = ctx_urn;
                                 self.queue = playable;
                                 self.play_queue_index(0);
                                 ctx.request_repaint();
@@ -1225,6 +1233,7 @@ impl SoundCloudApp {
                     context_queue,
                 } => {
                     self.active_playlist_key = None;
+                    self.active_context_urn = self.context_urn_for_current_route();
                     self.loading_playlist_key = None;
                     ctx.request_repaint();
                     if let Some(reason) = self
@@ -1263,6 +1272,7 @@ impl SoundCloudApp {
                 }
                 AppAction::PlayTrackAtFraction { track, fraction } => {
                     self.active_playlist_key = None;
+                    self.active_context_urn = self.context_urn_for_current_route();
                     self.loading_playlist_key = None;
                     ctx.request_repaint();
                     if let Some(reason) = self
@@ -1300,6 +1310,16 @@ impl SoundCloudApp {
                         }
                     } else {
                         let now_playing = self.audio.toggle_play_pause();
+                        if !now_playing {
+                            if let Some(tr) = self.current_track().cloned() {
+                                self.spawn_report_playback_event(
+                                    tr,
+                                    "pause",
+                                    (snap.position_secs * 1000.0) as u64,
+                                    "manual",
+                                );
+                            }
+                        }
                         self.sync_discord_rpc(now_playing, snap.position_secs, snap.duration_secs);
                     }
                 }
@@ -1798,6 +1818,7 @@ impl SoundCloudApp {
                     if !playable.is_empty() {
                         self.loading_playlist_key = None;
                         self.active_playlist_key = Some(key);
+                        self.active_context_urn = playlist_context_urn(&pl);
                         self.queue = playable;
                         self.play_queue_index(0);
                         ctx.request_repaint();
@@ -2177,6 +2198,7 @@ impl SoundCloudApp {
             return;
         };
         self.queue_index = Some(idx);
+        self.play_session_seq = self.play_session_seq.wrapping_add(1).max(1);
         self.last_playback_error = None;
         self.audio.play_track(
             track.clone(),
@@ -2191,6 +2213,62 @@ impl SoundCloudApp {
         if self.lyrics_open {
             self.ensure_lyrics_loaded_for_current(false);
         }
+    }
+
+    fn context_urn_for_current_route(&self) -> Option<String> {
+        match &self.route {
+            Route::PlaylistDetail(pid) if *pid != 0 => Some(format!("soundcloud:playlists:{pid}")),
+            Route::SystemPlaylist(urn) if !urn.trim().is_empty() => Some(urn.clone()),
+            Route::Profile(uid, _) if *uid != 0 => Some(format!("soundcloud:users:{uid}")),
+            _ => None,
+        }
+    }
+
+    fn record_track_played_official(&mut self, track: Track, playhead_ms: u64) {
+        // 1. Update local Library history & Home Recently Played immediately so UI feels instant
+        self.library.history.retain(|t| t.id != track.id);
+        self.library.history.insert(0, track.clone());
+        if self.library.history.len() > 50 {
+            self.library.history.truncate(50);
+        }
+        let home_item = HomeCardItem::Track(track.clone());
+        let key = home_item.dedup_key();
+        self.home.recently_played.retain(|it| it.dedup_key() != key);
+        self.home.recently_played.insert(0, home_item);
+        if self.home.recently_played.len() > 25 {
+            self.home.recently_played.truncate(25);
+        }
+
+        // 2. Report to official SoundCloud /me/play-history & eventlogger in background
+        let client = self.client.clone();
+        let ctx_urn = self.active_context_urn.clone();
+        self.rt.spawn(async move {
+            if let Err(e) = client.record_play_history(&track, ctx_urn.as_deref()).await {
+                tracing::debug!("Play-history report for track {} skipped: {}", track.id, e);
+            }
+            if let Err(e) = client
+                .report_playback_event(&track, "play", playhead_ms, ctx_urn.as_deref(), "manual")
+                .await
+            {
+                tracing::debug!("Playback play telemetry for track {} skipped: {}", track.id, e);
+            }
+        });
+    }
+
+    fn spawn_report_playback_event(
+        &self,
+        track: Track,
+        action: &'static str,
+        playhead_ms: u64,
+        trigger: &'static str,
+    ) {
+        let client = self.client.clone();
+        let ctx_urn = self.active_context_urn.clone();
+        self.rt.spawn(async move {
+            let _ = client
+                .report_playback_event(&track, action, playhead_ms, ctx_urn.as_deref(), trigger)
+                .await;
+        });
     }
 
     fn advance_track(&mut self, manual_skip: bool) {
@@ -2814,6 +2892,16 @@ impl Drop for SoundCloudApp {
     }
 }
 
+fn playlist_context_urn(pl: &Playlist) -> Option<String> {
+    if let Some(urn) = pl.effective_urn() {
+        Some(urn.to_string())
+    } else if pl.id != 0 {
+        Some(format!("soundcloud:playlists:{}", pl.id))
+    } else {
+        None
+    }
+}
+
 fn find_next_playable_index(
     queue: &[Track],
     current: usize,
@@ -2892,7 +2980,44 @@ impl rust_glass::App for SoundCloudApp {
 
         // 3. Poll audio playback state
         let snap = self.audio.snapshot();
+
+        // Official SoundCloud play-history & playback reporting once actively listened >= 3s
+        // (or >= 35% for very short tracks), strictly once per playback session.
+        if snap.status == PlaybackStatus::Playing
+            && self.play_session_seq != 0
+            && self.play_history_reported_seq != self.play_session_seq
+        {
+            let threshold_secs = if snap.duration_secs > 1.0 && snap.duration_secs < 10.0 {
+                (snap.duration_secs * 0.35).max(1.0)
+            } else {
+                3.0
+            };
+            if snap.position_secs >= threshold_secs {
+                self.play_history_reported_seq = self.play_session_seq;
+                if let Some(track) = self.current_track().cloned() {
+                    self.record_track_played_official(track, (snap.position_secs * 1000.0) as u64);
+                }
+            }
+        }
+
         if snap.track_finished {
+            if let Some(track) = self.current_track().cloned() {
+                if self.play_session_seq != 0
+                    && self.play_history_reported_seq != self.play_session_seq
+                {
+                    self.play_history_reported_seq = self.play_session_seq;
+                    self.record_track_played_official(
+                        track.clone(),
+                        (snap.duration_secs * 1000.0) as u64,
+                    );
+                }
+                self.spawn_report_playback_event(
+                    track,
+                    "finish",
+                    (snap.duration_secs * 1000.0) as u64,
+                    "auto",
+                );
+            }
             self.advance_track(false);
         }
 
