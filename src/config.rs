@@ -34,6 +34,67 @@ pub enum WaveformStyle {
     ClassicBars,
 }
 
+/// Visual theme for immersive Theater / Now Playing Mode (persisted in `AppConfig`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TheaterTheme {
+    /// Adapts dynamically to the active track's cover artwork palette.
+    #[default]
+    Adaptive,
+    /// 1. Pure OLED void with warm tungsten stage spotlight & champagne rim glow.
+    Obsidian,
+    /// 2. Arctic midnight with sweeping emerald, glacier cyan & polar violet aurora curtains.
+    Aurora,
+    /// 3. Synthwave indigo with electric magenta, laser cyan & neon horizon glow.
+    CyberNeon,
+    /// 4. Velvety dusk plum with molten SoundCloud tangerine, coral rose & golden ember bloom.
+    SunsetEmber,
+    /// 5. Luxury theater velvet burgundy with ruby spotlight & rose-gold shimmer.
+    CrimsonVelvet,
+    /// 6. Abyssal marine midnight with bioluminescent seafoam & cerulean caustic drift.
+    DeepOcean,
+    /// 7. Cosmic ultraviolet nebula with luminous orchid, periwinkle & stardust mist.
+    AmethystMist,
+    /// 8. Analog hi-fi listening lounge with honey gold, roasted copper, cream ivory & vinyl halo.
+    WarmVinyl,
+}
+
+impl TheaterTheme {
+    pub const ALL: [Self; 9] = [
+        Self::Adaptive,
+        Self::Obsidian,
+        Self::Aurora,
+        Self::CyberNeon,
+        Self::SunsetEmber,
+        Self::CrimsonVelvet,
+        Self::DeepOcean,
+        Self::AmethystMist,
+        Self::WarmVinyl,
+    ];
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Adaptive, Language::Ru) => "По обложке",
+            (Self::Adaptive, Language::En) => "Cover Art",
+            (Self::Obsidian, Language::Ru) => "OLED Обсидиан",
+            (Self::Obsidian, Language::En) => "OLED Obsidian",
+            (Self::Aurora, Language::Ru) => "Северное сияние",
+            (Self::Aurora, Language::En) => "Aurora Borealis",
+            (Self::CyberNeon, Language::Ru) => "Кибер Неон",
+            (Self::CyberNeon, Language::En) => "Cyber Neon",
+            (Self::SunsetEmber, Language::Ru) => "Закатный уголь",
+            (Self::SunsetEmber, Language::En) => "Sunset Ember",
+            (Self::CrimsonVelvet, Language::Ru) => "Бордовый бархат",
+            (Self::CrimsonVelvet, Language::En) => "Crimson Velvet",
+            (Self::DeepOcean, Language::Ru) => "Глубокий океан",
+            (Self::DeepOcean, Language::En) => "Deep Ocean",
+            (Self::AmethystMist, Language::Ru) => "Аметист",
+            (Self::AmethystMist, Language::En) => "Amethyst Mist",
+            (Self::WarmVinyl, Language::Ru) => "Тёплый винил",
+            (Self::WarmVinyl, Language::En) => "Warm Vinyl",
+        }
+    }
+}
+
 pub const EQ_BAND_COUNT: usize = 8;
 pub const EQ_FREQUENCIES_HZ: [f32; EQ_BAND_COUNT] =
     [60.0, 150.0, 400.0, 1000.0, 2400.0, 6000.0, 12000.0, 16000.0];
@@ -437,6 +498,8 @@ pub struct AppConfig {
     pub autoplay_related: bool,
     pub smooth_animations: bool,
     pub reactive_background: bool,
+    pub theater_show_lyrics: bool,
+    pub theater_theme: TheaterTheme,
     pub waveform_style: WaveformStyle,
     pub volume: f32,
     pub muted: bool,
@@ -463,6 +526,8 @@ impl Default for AppConfig {
             autoplay_related: true,
             smooth_animations: true,
             reactive_background: true,
+            theater_show_lyrics: true,
+            theater_theme: TheaterTheme::Adaptive,
             waveform_style: WaveformStyle::Mirrored,
             volume: 0.8,
             muted: false,
@@ -715,6 +780,13 @@ mod tests {
     fn app_config_defaults_reactive_background_on() {
         let cfg = AppConfig::default();
         assert!(cfg.reactive_background);
+        assert!(cfg.theater_show_lyrics);
+        assert_eq!(cfg.theater_theme, TheaterTheme::Adaptive);
+        assert_eq!(TheaterTheme::ALL.len(), 9);
+        for theme in TheaterTheme::ALL {
+            assert!(!theme.label(Language::Ru).is_empty());
+            assert!(!theme.label(Language::En).is_empty());
+        }
     }
 
     #[test]

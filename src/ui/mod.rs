@@ -201,9 +201,10 @@ pub struct SoundCloudApp {
     notifications_loading: bool,
     update_state: UpdateState,
 
-    // Immersive Lyrics Mode ("Now Playing")
+    // Immersive Theater / Lyrics Mode ("Now Playing")
     lyrics_open: bool,
     lyrics_hide_ui: bool,
+    theater_settings_open: bool,
     lyrics_spring: Spring,
     lyrics_chrome_spring: Spring,
     player_bar_reveal_spring: Spring,
@@ -336,6 +337,7 @@ impl SoundCloudApp {
             update_state: UpdateState::Idle,
             lyrics_open: false,
             lyrics_hide_ui: false,
+            theater_settings_open: false,
             lyrics_spring: Spring::new(0.0),
             lyrics_chrome_spring: Spring::new(1.0),
             player_bar_reveal_spring: Spring::new(1.0),
@@ -637,6 +639,7 @@ impl SoundCloudApp {
     fn set_route(&mut self, next: Route, push_history: bool) {
         self.lyrics_open = false;
         self.lyrics_hide_ui = false;
+        self.theater_settings_open = false;
         if self.route != next {
             let subtab_only = is_subtab_switch(&self.route, &next);
             if push_history {
@@ -696,6 +699,9 @@ impl SoundCloudApp {
     }
 
     fn ensure_lyrics_loaded_for_current(&mut self, force: bool) {
+        if !self.config.theater_show_lyrics {
+            return;
+        }
         let Some(track) = self.current_track().cloned() else {
             return;
         };
@@ -1401,6 +1407,7 @@ impl SoundCloudApp {
                         self.ensure_lyrics_loaded_for_current(false);
                     } else {
                         self.lyrics_hide_ui = false;
+                        self.theater_settings_open = false;
                         if ctx.is_window_fullscreen() {
                             ctx.set_fullscreen_window(false);
                         }
@@ -1409,6 +1416,7 @@ impl SoundCloudApp {
                 AppAction::CloseLyricsMode => {
                     self.lyrics_open = false;
                     self.lyrics_hide_ui = false;
+                    self.theater_settings_open = false;
                     if ctx.is_window_fullscreen() {
                         ctx.set_fullscreen_window(false);
                     }
@@ -1416,6 +1424,32 @@ impl SoundCloudApp {
                 AppAction::ToggleLyricsHideUi => {
                     if self.lyrics_open {
                         self.lyrics_hide_ui = !self.lyrics_hide_ui;
+                        if self.lyrics_hide_ui {
+                            self.theater_settings_open = false;
+                        }
+                    }
+                }
+                AppAction::ToggleTheaterSettings => {
+                    if self.lyrics_open {
+                        self.theater_settings_open = !self.theater_settings_open;
+                    }
+                }
+                AppAction::CloseTheaterSettings => {
+                    self.theater_settings_open = false;
+                }
+                AppAction::SetTheaterShowLyrics(enabled) => {
+                    if self.config.theater_show_lyrics != enabled {
+                        self.config.theater_show_lyrics = enabled;
+                        self.config.save();
+                        if enabled && self.lyrics_open {
+                            self.ensure_lyrics_loaded_for_current(false);
+                        }
+                    }
+                }
+                AppAction::SetTheaterTheme(theme) => {
+                    if self.config.theater_theme != theme {
+                        self.config.theater_theme = theme;
+                        self.config.save();
                     }
                 }
                 AppAction::ToggleFullscreen => {
@@ -2448,7 +2482,10 @@ impl SoundCloudApp {
         }
 
         if ctx.input.key_once(Key::Escape) {
-            if self.lyrics_hide_ui {
+            if self.theater_settings_open {
+                actions.push(AppAction::CloseTheaterSettings);
+                return;
+            } else if self.lyrics_hide_ui {
                 actions.push(AppAction::ToggleLyricsHideUi);
                 return;
             } else if ctx.is_window_fullscreen() {
@@ -3249,6 +3286,7 @@ impl rust_glass::App for SoundCloudApp {
         let player_bar_target = if !zen_active
             || pointer_at_bottom
             || self.queue_drawer_open
+            || self.theater_settings_open
             || (cur_bar_vis > 0.35 && ctx.input.down)
         {
             1.0
@@ -3691,6 +3729,9 @@ impl rust_glass::App for SoundCloudApp {
                 player_bar_visibility,
                 cur_track_clone.as_ref(),
                 cur_lyrics,
+                self.config.theater_show_lyrics,
+                self.config.theater_theme,
+                self.theater_settings_open,
                 snap.position_secs,
                 snap.duration_secs,
                 is_playing,
@@ -3743,6 +3784,7 @@ impl rust_glass::App for SoundCloudApp {
             self.config.muted,
             self.lyrics_open,
             self.lyrics_hide_ui,
+            self.theater_settings_open,
             player_bar_visibility,
             self.queue_drawer_open,
             self.queue.len(),

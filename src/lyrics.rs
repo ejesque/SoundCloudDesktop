@@ -45,8 +45,8 @@ pub struct TrackLyrics {
     pub synced: Vec<LyricLine>,
     pub plain: Vec<String>,
     pub instrumental: bool,
-    /// Original studio track duration reported by LRCLIB (used for automatic tempo-ratio sync
-    /// on slowed, sped-up, pitched, or nightcore uploads without relying on title keywords).
+    /// Original studio track duration reported by LRCLIB.
+    #[allow(dead_code)]
     pub original_duration_secs: Option<f64>,
     #[allow(dead_code)]
     pub matched_title: String,
@@ -63,34 +63,12 @@ impl TrackLyrics {
         !self.plain.is_empty()
     }
 
-    /// Computes automatic tempo scale (`actual_duration / original_duration`) by comparing the
-    /// actual playing track's length against the canonical studio recording's duration.
-    /// - Returns `1.0` when durations are close (normal speed) or out of realistic tempo bounds.
-    /// - Returns e.g. `1.20` for a 20% slowed track, or `0.80` for a 25% sped-up track.
-    pub fn tempo_time_scale(&self, actual_track_duration_secs: f64) -> f64 {
-        let Some(orig) = self.original_duration_secs else {
-            return 1.0;
-        };
-        if !orig.is_finite()
-            || !actual_track_duration_secs.is_finite()
-            || orig < 20.0
-            || actual_track_duration_secs < 20.0
-        {
-            return 1.0;
-        }
-        let diff = (actual_track_duration_secs - orig).abs();
-        let ratio = actual_track_duration_secs / orig;
-        if diff <= 3.5 || (ratio - 1.0).abs() <= 0.03 {
-            return 1.0;
-        }
-        if (0.58..=1.72).contains(&ratio) {
-            ratio
-        } else {
-            1.0
-        }
+    /// Studio tracks always play at 1.0x (altered-speed tracks are excluded by `is_modified_track`).
+    pub fn tempo_time_scale(&self, _actual_track_duration_secs: f64) -> f64 {
+        1.0
     }
 
-    /// Maps actual audio playback position (seconds) into original LRC lyric timeline seconds.
+    /// Maps actual audio playback position (seconds) into LRC lyric timeline seconds.
     pub fn playback_to_lyric_time(&self, pos_secs: f64, actual_track_duration_secs: f64) -> f64 {
         let scale = self.tempo_time_scale(actual_track_duration_secs);
         (pos_secs / scale).max(0.0)
@@ -363,6 +341,269 @@ fn estimate_word_timings(text: &str, start: f64, raw_end: f64) -> (f64, Vec<Lyri
     }
 
     (effective_end, words)
+}
+
+/// Detects modified/altered tracks (remixes, slowed, sped up, nightcore, reverb, bootlegs,
+/// mashups, flips, edits, covers, 8D/bass-boosted, instrumentals, acapellas, live rips, etc.)
+/// so lyrics are intentionally omitted for non-original versions.
+pub fn is_modified_track(track: &Track) -> bool {
+    let title = track.title.trim();
+    if title.is_empty() {
+        return false;
+    }
+
+    if text_has_unambiguous_mod_marker(title) {
+        return true;
+    }
+
+    // Check bracketed/parenthesized segments in the title: e.g. "(edit)", "[flip]", "(reverb)", "(live)", "(vip)"
+    for seg in extract_bracket_segments(title) {
+        if segment_has_contextual_mod_marker(&seg) {
+            return true;
+        }
+    }
+
+    // Check trailing tokens or post-separator suffixes (e.g. "Song - Artist Edit", "Song VIP", "Song Flip", "Song + Reverb")
+    let title_lower = title.to_lowercase();
+    if title_lower.contains("+ reverb") || title_lower.contains("& reverb") {
+        return true;
+    }
+    let title_tokens = normalize_tokens(title);
+    if let Some(last) = title_tokens.last() {
+        if matches!(
+            last.as_str(),
+            "remix"
+                | "rmx"
+                | "slowed"
+                | "spedup"
+                | "speedup"
+                | "nightcore"
+                | "daycore"
+                | "bootleg"
+                | "mashup"
+                | "rework"
+                | "refix"
+                | "redrum"
+                | "edit"
+                | "flip"
+                | "vip"
+                | "reverb"
+                | "cover"
+                | "instrumental"
+                | "karaoke"
+                | "acapella"
+                | "pitched"
+                | "screwed"
+                | "chopped"
+                | "ремикс"
+                | "кавер"
+                | "эдит"
+                | "едит"
+                | "минус"
+                | "минусовка"
+                | "замедлено"
+                | "ускорено"
+                | "найткор"
+                | "инструментал"
+                | "акапелла"
+                | "караоке"
+        ) {
+            return true;
+        }
+    }
+
+    // Also inspect SoundCloud tags for clear modification tags (avoid overly broad tags like "mix" or "live")
+    if let Some(ref tags) = track.tag_list {
+        if text_has_unambiguous_mod_marker(tags) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn extract_bracket_segments(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '(' | '[' | '{' => {
+                if depth == 0 {
+                    cur.clear();
+                } else {
+                    cur.push(ch);
+                }
+                depth += 1;
+            }
+            ')' | ']' | '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    let trimmed = cur.trim();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed.to_string());
+                    }
+                    cur.clear();
+                } else {
+                    cur.push(ch);
+                }
+            }
+            _ => {
+                if depth > 0 {
+                    cur.push(ch);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn text_has_unambiguous_mod_marker(raw: &str) -> bool {
+    let tokens = normalize_tokens(raw);
+    if tokens.is_empty() {
+        return false;
+    }
+    let joined = format!(" {} ", tokens.join(" "));
+
+    const PHRASES: &[&str] = &[
+        " slowed down ",
+        " slowed reverb ",
+        " slowed and reverb ",
+        " sped up ",
+        " speed up ",
+        " anti nightcore ",
+        " pitched up ",
+        " pitched down ",
+        " high pitch ",
+        " low pitch ",
+        " bass boosted ",
+        " bass boost ",
+        " club mix ",
+        " extended mix ",
+        " vip mix ",
+        " dj mix ",
+        " dj set ",
+        " radio edit ",
+        " jersey club ",
+        " drift phonk ",
+        " chopped and screwed ",
+        " chopped screwed ",
+        " chopped n screwed ",
+        " doomer wave ",
+        " doomer version ",
+        " 8d audio ",
+        " 16d audio ",
+        " 3d audio ",
+        " a cappella ",
+        " piano cover ",
+        " acoustic cover ",
+        " guitar cover ",
+        " vocal cover ",
+        " violin cover ",
+        " lofi cover ",
+        " lo fi cover ",
+        " lofi remix ",
+        " lo fi remix ",
+        " live at ",
+        " live from ",
+        " live session ",
+        " live version ",
+        " in another room ",
+        " from another room ",
+        " car bass ",
+        " car audio ",
+        " without vocals ",
+        " no vocals ",
+        " спид ап ",
+        " басс буст ",
+        " бас буст ",
+        " без слов ",
+    ];
+    if PHRASES.iter().any(|p| joined.contains(p)) {
+        return true;
+    }
+
+    const TOKENS: &[&str] = &[
+        "remix",
+        "rmx",
+        "slowed",
+        "spedup",
+        "speedup",
+        "nightcore",
+        "daycore",
+        "antinightcore",
+        "bootleg",
+        "mashup",
+        "megamix",
+        "rework",
+        "refix",
+        "redrum",
+        "bassboost",
+        "bassboosted",
+        "earrape",
+        "8d",
+        "16d",
+        "32d",
+        "muffled",
+        "acapella",
+        "instrumental",
+        "karaoke",
+        "doomer",
+        "chipmunk",
+        "ремикс",
+        "замедлено",
+        "замедленная",
+        "замедленный",
+        "ускорено",
+        "ускоренная",
+        "ускоренный",
+        "спидап",
+        "словед",
+        "слоувед",
+        "найткор",
+        "дэйкор",
+        "мэшап",
+        "мешап",
+        "бутлег",
+        "инструментал",
+        "минусовка",
+        "караоке",
+        "акапелла",
+        "бассбуст",
+        "басбуст",
+    ];
+    tokens.iter().any(|t| TOKENS.contains(&t.as_str()))
+}
+
+fn segment_has_contextual_mod_marker(seg: &str) -> bool {
+    if text_has_unambiguous_mod_marker(seg) {
+        return true;
+    }
+    let tokens = normalize_tokens(seg);
+    const CONTEXTUAL: &[&str] = &[
+        "edit",
+        "flip",
+        "vip",
+        "reverb",
+        "cover",
+        "pitched",
+        "chopped",
+        "screwed",
+        "mix",
+        "live",
+        "acoustic",
+        "unplugged",
+        "hardstyle",
+        "phonk",
+        "sped",
+        "slow",
+        "эдит",
+        "едит",
+        "кавер",
+        "минус",
+        "лайв",
+    ];
+    tokens.iter().any(|t| CONTEXTUAL.contains(&t.as_str()))
 }
 
 /// Cleans SoundCloud track titles and extracts `(artist, title)` search candidates.
@@ -854,7 +1095,8 @@ fn score_candidate(rec: &LrcLibRecord, artist: &str, title: &str, duration_secs:
         return -1000.0;
     }
 
-    // HARD GATE 4: Duration compatibility (allows 0.58x..1.72x for slowed/sped-up edits, rejects bogus lengths)
+    // HARD GATE 4: Strict original-recording duration compatibility — reject unmarked slowed,
+    // sped-up, or extended-remix uploads whose duration diverges from the studio recording.
     let mut duration_bonus = 0.0;
     if let Some(d) = rec.duration {
         if duration_secs > 15.0 && d > 15.0 {
@@ -862,15 +1104,10 @@ fn score_candidate(rec: &LrcLibRecord, artist: &str, title: &str, duration_secs:
             let ratio = duration_secs / d;
             if diff <= 3.5 {
                 duration_bonus = 36.0;
-            } else if diff <= 9.0 {
-                duration_bonus = 20.0;
-            } else if (0.58..=1.72).contains(&ratio) {
-                // Valid slowed/sped-up duration ratio relative to canonical studio recording
-                if !has_artist && !(0.75..=1.35).contains(&ratio) {
-                    return -1000.0;
-                }
-                let dist_from_one = (ratio - 1.0).abs();
-                duration_bonus = (12.0 - dist_from_one * 10.0).max(2.0);
+            } else if diff <= 9.0 && (0.91..=1.09).contains(&ratio) {
+                duration_bonus = 22.0;
+            } else if diff <= 12.0 && (0.90..=1.10).contains(&ratio) && has_artist {
+                duration_bonus = 10.0;
             } else {
                 return -1000.0;
             }
@@ -892,11 +1129,21 @@ fn score_candidate(rec: &LrcLibRecord, artist: &str, title: &str, duration_secs:
     score
 }
 
-/// Fetches synced/plain lyrics for a SoundCloud track from the public LRCLIB API.
+/// Fetches synced/plain lyrics for an original SoundCloud track from the public LRCLIB API.
+/// Modified versions (remixes, slowed, sped up, nightcore, edits, covers, etc.) return `Ok(None)`.
 pub async fn fetch_lyrics_for_track(
     http: &reqwest::Client,
     track: &Track,
 ) -> Result<Option<TrackLyrics>> {
+    if is_modified_track(track) {
+        tracing::info!(
+            "Skipping lyrics for modified/altered track {} ({})",
+            track.id,
+            track.title
+        );
+        return Ok(None);
+    }
+
     let duration_secs = track.effective_duration_ms() as f64 / 1000.0;
     let candidates = build_query_candidates(track);
     if candidates.is_empty() {
@@ -1063,35 +1310,42 @@ mod tests {
     }
 
     #[test]
-    fn duration_ratio_auto_scales_slowed_and_sped_up_lyrics_without_title_keywords() {
-        let tl = TrackLyrics {
-            synced: parse_lrc("[00:50.00]Chorus drop", 180.0),
-            plain: Vec::new(),
-            instrumental: false,
-            original_duration_secs: Some(180.0),
-            matched_title: "Song".into(),
-            matched_artist: "Artist".into(),
+    fn modified_track_filter_blocks_remixes_slowed_sped_up_and_keeps_originals() {
+        let make = |title: &str, tags: Option<&str>| Track {
+            id: 1,
+            title: title.to_string(),
+            tag_list: tags.map(str::to_string),
+            ..Default::default()
         };
-        // Normal speed (within ±3.5s): exact 1.0x
-        assert!((tl.tempo_time_scale(182.0) - 1.0).abs() < 1e-6);
 
-        // Slowed version (216s vs 180s original = 1.20x): chorus at 50s original lands at 60s actual
-        assert!((tl.tempo_time_scale(216.0) - 1.2).abs() < 1e-6);
-        assert!((tl.playback_to_lyric_time(60.0, 216.0) - 50.0).abs() < 1e-4);
-        assert!((tl.lyric_to_playback_time(50.0, 216.0) - 60.0).abs() < 1e-4);
+        // Must be filtered OUT (no lyrics)
+        assert!(is_modified_track(&make("Crystal Castles - Pale Flesh (Slowed + Reverb)", None)));
+        assert!(is_modified_track(&make("Song Name [Sped Up]", None)));
+        assert!(is_modified_track(&make("Song Name speed up", None)));
+        assert!(is_modified_track(&make("Artist - Track (DJ XYZ Remix)", None)));
+        assert!(is_modified_track(&make("Nightcore - Rockefeller Street", None)));
+        assert!(is_modified_track(&make("Track Name (Bootleg)", None)));
+        assert!(is_modified_track(&make("Track A x Track B Mashup", None)));
+        assert!(is_modified_track(&make("Song Name (8D Audio)", None)));
+        assert!(is_modified_track(&make("Song Name Bass Boosted", None)));
+        assert!(is_modified_track(&make("Song Name (Live)", None)));
+        assert!(is_modified_track(&make("Song Name (Instrumental)", None)));
+        assert!(is_modified_track(&make("Кино - Группа крови (замедлено)", None)));
+        assert!(is_modified_track(&make("Трек (ремикс)", None)));
+        assert!(is_modified_track(&make("Track Name (Prod Edit)", None)));
+        assert!(is_modified_track(&make("Song Name", Some("electronic slowed reverb"))));
 
-        // Sped-up version (144s vs 180s original = 0.80x): chorus at 50s original lands at 40s actual
-        assert!((tl.tempo_time_scale(144.0) - 0.8).abs() < 1e-6);
-        assert!((tl.playback_to_lyric_time(40.0, 144.0) - 50.0).abs() < 1e-4);
-        assert!((tl.lyric_to_playback_time(50.0, 144.0) - 40.0).abs() < 1e-4);
-
-        // Extreme mismatch (e.g., 30s snippet or 1-hour loop): safely stays 1.0x
-        assert!((tl.tempo_time_scale(30.0) - 1.0).abs() < 1e-6);
-        assert!((tl.tempo_time_scale(3600.0) - 1.0).abs() < 1e-6);
+        // Genuine original studio tracks MUST pass!
+        assert!(!is_modified_track(&make("Crystal Castles - Pale Flesh", None)));
+        assert!(!is_modified_track(&make("Slow Dancing in a Burning Room", None)));
+        assert!(!is_modified_track(&make("Speed of Sound", None)));
+        assert!(!is_modified_track(&make("Alive", None)));
+        assert!(!is_modified_track(&make("Кино - Группа крови", None)));
+        assert!(!is_modified_track(&make("Mixtape", None)));
     }
 
     #[test]
-    fn rejects_unrelated_and_foreign_script_lyrics_while_accepting_genuine_matches() {
+    fn rejects_unrelated_foreign_script_and_altered_speed_durations() {
         // 1. Random Hindi/Devanagari synced track returned for a Russian song MUST be rejected!
         let hindi_garbage = LrcLibRecord {
             track_name: "कुछ अलग गाना".into(),
@@ -1124,7 +1378,6 @@ mod tests {
             synced_lyrics: Some("[00:10.00]Now here you go again you say you want your freedom".into()),
         };
         assert!(score_candidate(&wrong_artist, "prod. R3RR0", "DREAMS", 180.0) < 0.0);
-        // Generic 1-word title with empty artist fallback MUST also be rejected!
         assert!(score_candidate(&wrong_artist, "", "DREAMS", 180.0) < 0.0);
 
         // 4. Genuine Russian Cyrillic match MUST score high and pass cleanly!
@@ -1138,8 +1391,8 @@ mod tests {
         };
         assert!(score_candidate(&genuine_ru, "Кино", "Группа крови", 285.0) >= 150.0);
 
-        // 5. Genuine slowed version (1.22x duration) with matching artist + title MUST still pass!
-        let genuine_en = LrcLibRecord {
+        // 5. Unmarked slowed/sped-up upload (e.g. 220s vs 180s original = 1.22x) MUST now be rejected!
+        let studio_en = LrcLibRecord {
             track_name: "Pale Flesh".into(),
             artist_name: "Crystal Castles".into(),
             duration: Some(180.0),
@@ -1147,6 +1400,8 @@ mod tests {
             plain_lyrics: None,
             synced_lyrics: Some("[00:15.00]Shadows dancing in the dark tonight".into()),
         };
-        assert!(score_candidate(&genuine_en, "Crystal Castles", "Pale Flesh", 220.0) >= 140.0);
+        assert!(score_candidate(&studio_en, "Crystal Castles", "Pale Flesh", 220.0) < 0.0);
+        // Same track at original studio duration passes cleanly
+        assert!(score_candidate(&studio_en, "Crystal Castles", "Pale Flesh", 181.0) >= 150.0);
     }
 }

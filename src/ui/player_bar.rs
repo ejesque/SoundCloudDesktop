@@ -34,6 +34,7 @@ pub fn show_player_bar(
     muted: bool,
     lyrics_open: bool,
     lyrics_hide_ui: bool,
+    theater_settings_open: bool,
     slide_visibility: f32,
     queue_open: bool,
     queue_len: usize,
@@ -338,10 +339,38 @@ pub fn show_player_bar(
                     );
                 }
 
-                // Now Playing controls live cleanly right in the bottom player bar:
-                // When Now Playing is open: [Hide UI (Eye)] [True OS Fullscreen] [Collapse]
+                // Now Playing / Theater controls live cleanly right in the bottom player bar:
+                // When Theater Mode is open: [Theater Settings] [Hide UI (Eye)] [True OS Fullscreen] [Collapse]
                 // When browsing normally: single clean [Expand] icon button
                 if lyrics_open {
+                    if icon_button_png(
+                        ui,
+                        assets,
+                        AppIcon::Settings,
+                        Vec2::splat(30.0),
+                        16.0,
+                        if theater_settings_open {
+                            SC_ORANGE
+                        } else {
+                            pal.text_secondary
+                        },
+                        if theater_settings_open {
+                            SC_ORANGE
+                        } else {
+                            pal.text_primary
+                        },
+                        if theater_settings_open {
+                            SC_ORANGE.alpha(0.18)
+                        } else {
+                            pal.surface_hover
+                        },
+                        true,
+                    )
+                    .clicked
+                    {
+                        actions.push(AppAction::ToggleTheaterSettings);
+                    }
+
                     if icon_button_png(
                         ui,
                         assets,
