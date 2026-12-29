@@ -602,6 +602,206 @@ fn record_to_lyrics(rec: LrcLibRecord, track_duration_secs: f64) -> Option<Track
     })
 }
 
+/// Normalizes text into lowercase Unicode alphanumeric tokens (folding `ё` -> `е` for Russian).
+fn normalize_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(if lc == 'ё' { 'е' } else { lc });
+            }
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Computes symmetric token overlap (Dice / F1 score in `0.0..=1.0`) between two strings.
+fn token_similarity(a: &str, b: &str) -> f64 {
+    let ta = normalize_tokens(a);
+    let tb = normalize_tokens(b);
+    if ta.is_empty() || tb.is_empty() {
+        return 0.0;
+    }
+    if ta == tb {
+        return 1.0;
+    }
+    let joined_a = ta.join(" ");
+    let joined_b = tb.join(" ");
+    if joined_a == joined_b {
+        return 1.0;
+    }
+
+    let mut used = vec![false; tb.len()];
+    let mut matches = 0usize;
+    for wa in &ta {
+        if let Some((idx, _)) = tb
+            .iter()
+            .enumerate()
+            .find(|(i, wb)| !used[*i] && *wb == wa)
+        {
+            used[idx] = true;
+            matches += 1;
+        }
+    }
+    (2.0 * matches as f64) / (ta.len() + tb.len()) as f64
+}
+
+/// Checks whether artist `query_artist` genuinely matches `rec_artist` (exact, featured artist,
+/// or strong token overlap).
+fn artist_match_score(query_artist: &str, rec_artist: &str) -> f64 {
+    let sim = token_similarity(query_artist, rec_artist);
+    if sim >= 0.8 {
+        return sim;
+    }
+    let qa = normalize_tokens(query_artist);
+    let ra = normalize_tokens(rec_artist);
+    if qa.is_empty() || ra.is_empty() {
+        return 0.0;
+    }
+    // Check if ALL tokens of the shorter artist name appear in the longer one
+    // (handles "Crystal Castles" vs "Crystal Castles, Robert Smith")
+    let (shorter, longer) = if qa.len() <= ra.len() {
+        (&qa, &ra)
+    } else {
+        (&ra, &qa)
+    };
+    let all_present = shorter.iter().all(|w| longer.iter().any(|lw| lw == w));
+    if all_present && shorter.iter().map(|w| w.chars().count()).sum::<usize>() >= 3 {
+        return 0.85;
+    }
+    sim
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptKind {
+    Latin,
+    Cyrillic,
+    Devanagari,
+    Thai,
+    Arabic,
+    Hebrew,
+    Hangul,
+    Cjk,
+    OtherNonLatin,
+}
+
+fn classify_char_script(ch: char) -> Option<ScriptKind> {
+    if !ch.is_alphabetic() {
+        return None;
+    }
+    let cp = ch as u32;
+    Some(match cp {
+        0x0041..=0x024F | 0x1E00..=0x1EFF => ScriptKind::Latin,
+        0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => ScriptKind::Cyrillic,
+        0x0900..=0x097F => ScriptKind::Devanagari,
+        0x0E00..=0x0E7F => ScriptKind::Thai,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF => ScriptKind::Arabic,
+        0x0590..=0x05FF => ScriptKind::Hebrew,
+        0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F => ScriptKind::Hangul,
+        0x3040..=0x30FF | 0x4E00..=0x9FFF | 0x3400..=0x4DBF => ScriptKind::Cjk,
+        _ => ScriptKind::OtherNonLatin,
+    })
+}
+
+fn count_script_chars(text: &str) -> (usize, [usize; 9]) {
+    let mut counts = [0usize; 9];
+    let mut total = 0usize;
+    for ch in text.chars() {
+        if let Some(sk) = classify_char_script(ch) {
+            counts[sk as usize] += 1;
+            total += 1;
+        }
+    }
+    (total, counts)
+}
+
+/// Strips `[mm:ss.xx]` / `<mm:ss.xx>` LRC tags before checking the script of lyric text.
+fn strip_lrc_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_bracket = false;
+    let mut in_angle = false;
+    for ch in raw.chars() {
+        match ch {
+            '[' => in_bracket = true,
+            ']' if in_bracket => in_bracket = false,
+            '<' => in_angle = true,
+            '>' if in_angle => in_angle = false,
+            _ if !in_bracket && !in_angle => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Rejects clearly mismatched scripts (e.g. Hindi/Thai/Arabic/CJK lyrics returned for a Russian
+/// or English track, or non-Cyrillic lyrics returned for a Cyrillic track without an exact artist match).
+fn is_script_compatible(
+    query_title: &str,
+    query_artist: &str,
+    rec: &LrcLibRecord,
+    artist_sim: f64,
+) -> bool {
+    let meta = format!("{} {}", query_title, query_artist);
+    let (meta_total, meta_counts) = count_script_chars(&meta);
+    let (title_total, title_counts) = count_script_chars(query_title);
+
+    let raw_lyrics = rec
+        .synced_lyrics
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| rec.plain_lyrics.as_deref().filter(|s| !s.trim().is_empty()));
+    let Some(raw_lyrics) = raw_lyrics else {
+        return true;
+    };
+    let clean_lyrics = strip_lrc_tags(raw_lyrics);
+    let (lyr_total, lyr_counts) = count_script_chars(&clean_lyrics);
+    if lyr_total < 15 || meta_total == 0 {
+        return true;
+    }
+
+    // 1. Block completely foreign scripts (Hindi/Devanagari, Thai, Arabic, Hebrew, Korean, CJK, etc.)
+    //    unless the track title or artist ALSO contains that script!
+    for foreign in [
+        ScriptKind::Devanagari,
+        ScriptKind::Thai,
+        ScriptKind::Arabic,
+        ScriptKind::Hebrew,
+        ScriptKind::Hangul,
+        ScriptKind::Cjk,
+        ScriptKind::OtherNonLatin,
+    ] {
+        let lyr_share = lyr_counts[foreign as usize] as f64 / lyr_total as f64;
+        if lyr_share >= 0.25 && meta_counts[foreign as usize] == 0 {
+            return false;
+        }
+    }
+
+    // 2. If the track title is predominantly Cyrillic (Russian/Ukrainian/etc.), reject lyrics
+    //    that contain almost no Cyrillic unless the artist matched very strongly (e.g. bilingual song).
+    if title_total >= 3 {
+        let title_cyr_share = title_counts[ScriptKind::Cyrillic as usize] as f64 / title_total as f64;
+        let lyr_cyr_share = lyr_counts[ScriptKind::Cyrillic as usize] as f64 / lyr_total as f64;
+        if title_cyr_share >= 0.60 && lyr_cyr_share < 0.12 && artist_sim < 0.85 {
+            return false;
+        }
+    }
+
+    // 3. Conversely, if the track metadata is 100% Latin (no Cyrillic at all) and lyrics are
+    //    predominantly Cyrillic, require a very strong artist + title match.
+    let lyr_cyr_share = lyr_counts[ScriptKind::Cyrillic as usize] as f64 / lyr_total as f64;
+    if lyr_cyr_share >= 0.50 && meta_counts[ScriptKind::Cyrillic as usize] == 0 && artist_sim < 0.85 {
+        return false;
+    }
+
+    true
+}
+
 fn score_candidate(rec: &LrcLibRecord, artist: &str, title: &str, duration_secs: f64) -> f64 {
     let has_synced = rec
         .synced_lyrics
@@ -617,53 +817,78 @@ fn score_candidate(rec: &LrcLibRecord, artist: &str, title: &str, duration_secs:
         return -1000.0;
     }
 
-    let mut score = if has_synced {
-        100.0
-    } else if has_plain {
-        35.0
-    } else {
-        10.0
-    };
+    // Clean parenthetical suffixes (e.g. "(Remastered)", "(Album Version)") on LRCLIB track name
+    let clean_rec_title = clean_track_title(&rec.track_name);
+    let title_sim = token_similarity(title, &rec.track_name)
+        .max(token_similarity(title, &clean_rec_title));
 
-    let rt = rec.track_name.to_lowercase();
-    let qt = title.to_lowercase();
-    if rt == qt {
-        score += 48.0;
-    } else if rt.contains(&qt) || qt.contains(&rt) {
-        score += 24.0;
+    // HARD GATE 1: Title must genuinely match — never accept an unrelated track!
+    if title_sim < 0.60 {
+        return -1000.0;
     }
 
-    if !artist.is_empty() {
-        let ra = rec.artist_name.to_lowercase();
-        let qa = artist.to_lowercase();
-        if ra == qa {
-            score += 38.0;
-        } else if ra.contains(&qa) || qa.contains(&ra) {
-            score += 18.0;
-        } else {
-            score -= 12.0;
+    let has_artist = !artist.trim().is_empty();
+    let artist_sim = if has_artist {
+        artist_match_score(artist, &rec.artist_name)
+    } else {
+        0.0
+    };
+
+    // HARD GATE 2: Artist verification
+    if has_artist {
+        if artist_sim < 0.45 {
+            return -1000.0;
+        }
+    } else {
+        // Title-only fallback (when SoundCloud uploader is a fan repost account without "Artist - Title"):
+        // Require a very specific, near-exact title match so generic words never grab random songs!
+        let title_tokens = normalize_tokens(title);
+        let title_chars: usize = title_tokens.iter().map(|w| w.chars().count()).sum();
+        if title_sim < 0.90 || (title_tokens.len() < 2 && title_chars < 8) {
+            return -1000.0;
         }
     }
 
+    // HARD GATE 3: Script / alphabet sanity (never put Hindi/Thai/Arabic/CJK lyrics on Russian/English tracks!)
+    if !is_script_compatible(title, artist, rec, artist_sim) {
+        return -1000.0;
+    }
+
+    // HARD GATE 4: Duration compatibility (allows 0.58x..1.72x for slowed/sped-up edits, rejects bogus lengths)
+    let mut duration_bonus = 0.0;
     if let Some(d) = rec.duration {
         if duration_secs > 15.0 && d > 15.0 {
             let diff = (d - duration_secs).abs();
             let ratio = duration_secs / d;
             if diff <= 3.5 {
-                score += 34.0;
+                duration_bonus = 36.0;
             } else if diff <= 9.0 {
-                score += 18.0;
+                duration_bonus = 20.0;
             } else if (0.58..=1.72).contains(&ratio) {
-                // Valid slowed/sped-up duration ratio relative to original studio recording:
-                // prefer closer durations when tied, without penalizing authentic tempo edits!
+                // Valid slowed/sped-up duration ratio relative to canonical studio recording
+                if !has_artist && !(0.75..=1.35).contains(&ratio) {
+                    return -1000.0;
+                }
                 let dist_from_one = (ratio - 1.0).abs();
-                score += (10.0 - dist_from_one * 10.0).max(2.0);
+                duration_bonus = (12.0 - dist_from_one * 10.0).max(2.0);
             } else {
-                score -= 38.0;
+                return -1000.0;
             }
         }
     }
 
+    let mut score = if has_synced {
+        50.0
+    } else if has_plain {
+        20.0
+    } else {
+        5.0
+    };
+    score += title_sim * 60.0;
+    if has_artist {
+        score += artist_sim * 50.0;
+    }
+    score += duration_bonus;
     score
 }
 
@@ -697,9 +922,11 @@ pub async fn fetch_lyrics_for_track(
         if let Ok(resp) = req.send().await {
             if resp.status().is_success() {
                 if let Ok(rec) = resp.json::<LrcLibRecord>().await {
-                    if let Some(parsed) = record_to_lyrics(rec, duration_secs) {
-                        if parsed.has_synced() || parsed.instrumental {
-                            return Ok(Some(parsed));
+                    if score_candidate(&rec, artist, title, duration_secs) >= 95.0 {
+                        if let Some(parsed) = record_to_lyrics(rec, duration_secs) {
+                            if parsed.has_synced() || parsed.instrumental {
+                                return Ok(Some(parsed));
+                            }
                         }
                     }
                 }
@@ -707,43 +934,52 @@ pub async fn fetch_lyrics_for_track(
         }
     }
 
-    // 2. Broader `/api/search` across cleaned candidates, picking highest-scoring synced match
+    // 2. Structured `/api/search` (track_name + artist_name first, falling back to `q=`)
+    //    with strict multi-gate verification so unrelated/wrong-language songs are NEVER shown!
     let mut best_record: Option<(f64, LrcLibRecord)> = None;
-    for (artist, title) in candidates.iter().take(3) {
-        let q = if artist.is_empty() {
-            title.clone()
+    for (artist, title) in candidates.iter().take(4) {
+        let search_url = if !artist.is_empty() {
+            reqwest::Url::parse_with_params(
+                LRCLIB_SEARCH_URL,
+                &[
+                    ("track_name", title.as_str()),
+                    ("artist_name", artist.as_str()),
+                ],
+            )
+            .ok()
         } else {
-            format!("{} {}", artist, title)
+            reqwest::Url::parse_with_params(LRCLIB_SEARCH_URL, &[("track_name", title.as_str())])
+                .ok()
         };
-        let Ok(url) = reqwest::Url::parse_with_params(LRCLIB_SEARCH_URL, &[("q", q.as_str())])
-        else {
-            continue;
-        };
-        let resp = http
-            .get(url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .context("Failed to reach LRCLIB")?;
-        if !resp.status().is_success() {
-            continue;
-        }
-        let list: Vec<LrcLibRecord> = resp.json().await.unwrap_or_default();
-        for rec in list {
-            let sc = score_candidate(&rec, artist, title, duration_secs);
-            if sc > 20.0 {
-                let replace = best_record
-                    .as_ref()
-                    .map(|(best_sc, _)| sc > *best_sc)
-                    .unwrap_or(true);
-                if replace {
-                    best_record = Some((sc, rec));
+
+        if let Some(url) = search_url {
+            let resp = http
+                .get(url)
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .context("Failed to reach LRCLIB")?;
+            if resp.status().is_success() {
+                let list: Vec<LrcLibRecord> = resp.json().await.unwrap_or_default();
+                for rec in list {
+                    let sc = score_candidate(&rec, artist, title, duration_secs);
+                    if sc >= 95.0 {
+                        let replace = best_record
+                            .as_ref()
+                            .map(|(best_sc, _)| sc > *best_sc)
+                            .unwrap_or(true);
+                        if replace {
+                            best_record = Some((sc, rec));
+                        }
+                    }
                 }
             }
         }
+
+        // Stop early as soon as we have a high-confidence synced match
         if best_record
             .as_ref()
-            .map(|(sc, r)| *sc >= 140.0 && r.synced_lyrics.is_some())
+            .map(|(sc, r)| *sc >= 155.0 && r.synced_lyrics.is_some())
             .unwrap_or(false)
         {
             break;
@@ -852,5 +1088,65 @@ mod tests {
         // Extreme mismatch (e.g., 30s snippet or 1-hour loop): safely stays 1.0x
         assert!((tl.tempo_time_scale(30.0) - 1.0).abs() < 1e-6);
         assert!((tl.tempo_time_scale(3600.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejects_unrelated_and_foreign_script_lyrics_while_accepting_genuine_matches() {
+        // 1. Random Hindi/Devanagari synced track returned for a Russian song MUST be rejected!
+        let hindi_garbage = LrcLibRecord {
+            track_name: "कुछ अलग गाना".into(),
+            artist_name: "Some Bollywood Artist".into(),
+            duration: Some(180.0),
+            instrumental: false,
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:10.00]तेरे बिना जिया जाए ना मेरे यार".into()),
+        };
+        assert!(score_candidate(&hindi_garbage, "nahojku", "прощай", 180.0) < 0.0);
+
+        // 2. Random Thai lyrics even if title accidentally matched MUST be rejected on Russian song!
+        let thai_garbage = LrcLibRecord {
+            track_name: "прощай".into(),
+            artist_name: "nahojku".into(),
+            duration: Some(180.0),
+            instrumental: false,
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:10.00]ความรักของเราไม่เคยเปลี่ยนแปลงไปไหนเลย".into()),
+        };
+        assert!(score_candidate(&thai_garbage, "nahojku", "прощай", 180.0) < 0.0);
+
+        // 3. Wrong artist with synced lyrics MUST be rejected even with same title!
+        let wrong_artist = LrcLibRecord {
+            track_name: "Dreams".into(),
+            artist_name: "Fleetwood Mac".into(),
+            duration: Some(180.0),
+            instrumental: false,
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:10.00]Now here you go again you say you want your freedom".into()),
+        };
+        assert!(score_candidate(&wrong_artist, "prod. R3RR0", "DREAMS", 180.0) < 0.0);
+        // Generic 1-word title with empty artist fallback MUST also be rejected!
+        assert!(score_candidate(&wrong_artist, "", "DREAMS", 180.0) < 0.0);
+
+        // 4. Genuine Russian Cyrillic match MUST score high and pass cleanly!
+        let genuine_ru = LrcLibRecord {
+            track_name: "Группа крови".into(),
+            artist_name: "Кино".into(),
+            duration: Some(284.0),
+            instrumental: false,
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:25.00]Тёплое место, но улицы ждут отпечатков наших ног".into()),
+        };
+        assert!(score_candidate(&genuine_ru, "Кино", "Группа крови", 285.0) >= 150.0);
+
+        // 5. Genuine slowed version (1.22x duration) with matching artist + title MUST still pass!
+        let genuine_en = LrcLibRecord {
+            track_name: "Pale Flesh".into(),
+            artist_name: "Crystal Castles".into(),
+            duration: Some(180.0),
+            instrumental: false,
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:15.00]Shadows dancing in the dark tonight".into()),
+        };
+        assert!(score_candidate(&genuine_en, "Crystal Castles", "Pale Flesh", 220.0) >= 140.0);
     }
 }
