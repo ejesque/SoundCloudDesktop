@@ -13,7 +13,7 @@ use std::time::Duration;
 
 pub const API_V2_BASE: &str = "https://api-v2.soundcloud.com";
 pub const WEB_BASE: &str = "https://soundcloud.com";
-pub const DEFAULT_APP_VERSION: &str = "1736000000";
+pub const DEFAULT_APP_VERSION: &str = "1798453537";
 pub const SC_WEB_CLIENT_APPLICATION_ID: u64 = 46941;
 const EVENTGATEWAY_FALLBACK_URL: &str = "https://no9pldds1lmn3.soundcloud.com/me";
 
@@ -30,6 +30,18 @@ fn generate_anonymous_id() -> String {
     )
 }
 
+fn generate_session_id() -> String {
+    let mut b = [0u8; 16];
+    rand::rng().fill(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
 #[derive(Clone)]
 pub struct SoundCloudClient {
     http: Arc<RwLock<reqwest::Client>>,
@@ -37,6 +49,7 @@ pub struct SoundCloudClient {
     oauth_token: Arc<RwLock<String>>,
     app_version: Arc<RwLock<String>>,
     anonymous_id: Arc<String>,
+    session_id: Arc<String>,
 }
 
 impl SoundCloudClient {
@@ -53,6 +66,7 @@ impl SoundCloudClient {
             oauth_token: Arc::new(RwLock::new(oauth_token)),
             app_version: Arc::new(RwLock::new(DEFAULT_APP_VERSION.to_string())),
             anonymous_id: Arc::new(generate_anonymous_id()),
+            session_id: Arc::new(generate_session_id()),
         })
     }
 
@@ -140,6 +154,34 @@ impl SoundCloudClient {
 
     pub fn anonymous_id(&self) -> &str {
         self.anonymous_id.as_str()
+    }
+
+    pub fn session_id(&self) -> &str {
+        self.session_id.as_str()
+    }
+
+    /// Lightweight fetch of `https://soundcloud.com/` to keep `app_version` synced with live web.
+    pub async fn sync_live_app_version(&self) -> Result<String> {
+        let html = self
+            .http()
+            .get(WEB_BASE)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        if let Some(idx) = html.find("__sc_version=\"") {
+            let rest = &html[idx + "__sc_version=\"".len()..];
+            if let Some(end) = rest.find('"') {
+                let ver = &rest[..end];
+                if !ver.is_empty() && ver.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    *self.app_version.write() = ver.to_string();
+                    tracing::info!("Synced live SoundCloud app_version={}", ver);
+                    return Ok(ver.to_string());
+                }
+            }
+        }
+        Ok(self.app_version())
     }
 
     /// Ensures a valid public `client_id` is available by scraping official `soundcloud.com` JS bundles if needed.
@@ -352,6 +394,7 @@ impl SoundCloudClient {
         if !self.is_authenticated() {
             return Err(anyhow!("Sign in required for this action"));
         }
+        let raw_json = serde_json::to_string(body)?;
         let mut cid = self.ensure_client_id().await?;
         for attempt in 1..=2 {
             let mut url = url::Url::parse(&format!("{}{}", API_V2_BASE, path))?;
@@ -361,11 +404,20 @@ impl SoundCloudClient {
                 .append_pair("app_locale", "en");
             let resp = self
                 .apply_auth(self.http().post(url))
-                .json(body)
+                .header(CONTENT_TYPE, "application/json; charset=UTF-8")
+                .body(raw_json.clone())
                 .send()
                 .await?;
             let status = resp.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 1 {
+            if (status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN)
+                && attempt == 1
+            {
+                tracing::warn!(
+                    "POST {} returned HTTP {} on attempt 1; refreshing client_id & app_version",
+                    path,
+                    status
+                );
                 if let Ok(new_cid) = self.refresh_client_id().await {
                     cid = new_cid;
                     continue;
@@ -373,7 +425,7 @@ impl SoundCloudClient {
             }
             if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
-                let snippet: String = text.chars().take(200).collect();
+                let snippet: String = text.chars().take(240).collect();
                 return Err(anyhow!("POST {} failed ({}): {}", path, status, snippet));
             }
             return Ok(status);

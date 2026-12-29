@@ -217,7 +217,9 @@ pub struct SoundCloudApp {
     active_context_urn: Option<String>,
     loading_playlist_key: Option<String>,
     play_session_seq: u64,
+    play_started_reported_seq: u64,
     play_history_reported_seq: u64,
+    last_checkpoint_secs: f64,
     shuffle: bool,
     repeat: RepeatMode,
     queue_drawer_open: bool,
@@ -345,7 +347,9 @@ impl SoundCloudApp {
             active_context_urn: None,
             loading_playlist_key: None,
             play_session_seq: 0,
+            play_started_reported_seq: 0,
             play_history_reported_seq: 0,
+            last_checkpoint_secs: 0.0,
             shuffle: false,
             repeat: RepeatMode::Off,
             queue_drawer_open: false,
@@ -377,6 +381,13 @@ impl SoundCloudApp {
         }
         if self.client.client_id().is_empty() {
             self.spawn_refresh_client_id();
+        } else {
+            let client = self.client.clone();
+            self.rt.spawn(async move {
+                if let Err(e) = client.sync_live_app_version().await {
+                    tracing::debug!("Background app_version sync skipped: {}", e);
+                }
+            });
         }
         if self.client.is_authenticated() {
             self.spawn_load_me();
@@ -1325,21 +1336,20 @@ impl SoundCloudApp {
                         }
                     } else {
                         let now_playing = self.audio.toggle_play_pause();
-                        if !now_playing {
-                            if let Some(tr) = self.current_track().cloned() {
-                                self.spawn_report_playback_event(
-                                    tr,
-                                    "pause",
-                                    (snap.position_secs * 1000.0) as u64,
-                                    "manual",
-                                );
-                            }
+                        if let Some(tr) = self.current_track().cloned() {
+                            self.spawn_report_playback_event(
+                                tr,
+                                if now_playing { "play" } else { "pause" },
+                                (snap.position_secs * 1000.0) as u64,
+                                "manual",
+                            );
                         }
                         self.sync_discord_rpc(now_playing, snap.position_secs, snap.duration_secs);
                     }
                 }
                 AppAction::Seek(secs) => {
                     self.audio.seek(secs);
+                    self.last_checkpoint_secs = secs;
                     let snap = self.audio.snapshot();
                     self.sync_discord_rpc(
                         snap.status == PlaybackStatus::Playing,
@@ -2156,11 +2166,13 @@ impl SoundCloudApp {
                     self.spawn_load_feed(None);
                 }
             }
-            Route::Library(_) => {
+            Route::Library(tab) => {
                 if self.library.likes.is_empty() && !self.library.loading {
                     if let Some(uid) = self.me.as_ref().map(|u| u.id) {
                         self.spawn_load_library(uid);
                     }
+                } else if *tab == LibraryTab::History && self.client.is_authenticated() {
+                    self.spawn_refresh_play_history();
                 }
             }
             Route::Profile(uid, tab) => {
@@ -2214,6 +2226,7 @@ impl SoundCloudApp {
         };
         self.queue_index = Some(idx);
         self.play_session_seq = self.play_session_seq.wrapping_add(1).max(1);
+        self.last_checkpoint_secs = 0.0;
         self.last_playback_error = None;
         self.audio.play_track(
             track.clone(),
@@ -2239,13 +2252,33 @@ impl SoundCloudApp {
         }
     }
 
-    fn record_track_played_official(&mut self, track: Track, playhead_ms: u64) {
-        // Send official SoundCloud `POST /me/play-history` + EventGateway `POST /me` to SoundCloud's
+    fn spawn_refresh_play_history(&self) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let (tracks_res, home_res) =
+                tokio::join!(client.get_play_history(), client.get_recently_played_home());
+            let tracks: Vec<Track> = tracks_res
+                .map(|c| c.collection.into_iter().filter_map(|i| i.track).collect())
+                .unwrap_or_default();
+            let home_recently_played = home_res.unwrap_or_default();
+            if !tracks.is_empty() || !home_recently_played.is_empty() {
+                let _ = tx.send(AsyncEvent::PlayHistorySynced {
+                    tracks,
+                    home_recently_played,
+                });
+                Self::wake(&waker);
+            }
+        });
+    }
+
+    fn record_track_played_official(&mut self, track: Track) {
+        // Send official SoundCloud `POST /me/play-history` (`playHistoryAdd`) to SoundCloud's
         // servers, and ONLY update Library/Home history from SoundCloud's real server response
         // (`GET /me/play-history/tracks` + `GET /me/play-history/contexts`) once confirmed.
         let client = self.client.clone();
         let ctx_urn = self.active_context_urn.clone();
-        let my_user_id = self.me.as_ref().map(|u| u.id);
         let tx = self.tx.clone();
         let waker = self.waker.clone();
 
@@ -2262,38 +2295,37 @@ impl SoundCloudApp {
                 }
             };
 
-            if let Err(e) = client
-                .report_playback_event(
-                    &track,
-                    my_user_id,
-                    "play",
-                    playhead_ms,
-                    ctx_urn.as_deref(),
-                    "manual",
-                )
-                .await
-            {
-                tracing::warn!(
-                    "Failed to send SoundCloud EventGateway play event for track {}: {}",
-                    track.id,
-                    e
-                );
-            }
-
-            // Re-fetch authoritative server-side play history after SoundCloud confirms HTTP 2xx
+            // Re-fetch authoritative server-side play history after SoundCloud confirms HTTP 2xx,
+            // allowing SoundCloud's backend ~1s to index the new history entry (with one retry).
             if history_ok && client.is_authenticated() {
-                let (tracks_res, home_res) =
-                    tokio::join!(client.get_play_history(), client.get_recently_played_home());
-                let tracks: Vec<Track> = tracks_res
-                    .map(|c| c.collection.into_iter().filter_map(|i| i.track).collect())
-                    .unwrap_or_default();
-                let home_recently_played = home_res.unwrap_or_default();
-                if !tracks.is_empty() || !home_recently_played.is_empty() {
-                    let _ = tx.send(AsyncEvent::PlayHistorySynced {
-                        tracks,
-                        home_recently_played,
-                    });
-                    Self::wake(&waker);
+                for delay_ms in [1000u64, 2500u64] {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let (tracks_res, home_res) = tokio::join!(
+                        client.get_play_history(),
+                        client.get_recently_played_home()
+                    );
+                    let tracks: Vec<Track> = tracks_res
+                        .map(|c| c.collection.into_iter().filter_map(|i| i.track).collect())
+                        .unwrap_or_default();
+                    let home_recently_played = home_res.unwrap_or_default();
+                    let top_matches = tracks.first().map(|t| t.id == track.id).unwrap_or(false);
+                    tracing::info!(
+                        "Re-fetched SoundCloud server play history after {}ms: {} tracks (top_id={:?}, expected={})",
+                        delay_ms,
+                        tracks.len(),
+                        tracks.first().map(|t| t.id),
+                        track.id
+                    );
+                    if !tracks.is_empty() || !home_recently_played.is_empty() {
+                        let _ = tx.send(AsyncEvent::PlayHistorySynced {
+                            tracks,
+                            home_recently_played,
+                        });
+                        Self::wake(&waker);
+                    }
+                    if top_matches {
+                        break;
+                    }
                 }
             }
         });
@@ -3041,8 +3073,25 @@ impl rust_glass::App for SoundCloudApp {
         // 3. Poll audio playback state
         let snap = self.audio.snapshot();
 
-        // Official SoundCloud play-history & EventGateway reporting once actively played >= 1s
-        // (matching soundcloud.com `waitForPlayThreshold` = 1000ms), strictly once per playback session.
+        // 1. Official EventGateway `play` event the moment playback actually starts (`AudioEventGenerator`)
+        if snap.status == PlaybackStatus::Playing
+            && self.play_session_seq != 0
+            && self.play_started_reported_seq != self.play_session_seq
+        {
+            self.play_started_reported_seq = self.play_session_seq;
+            self.last_checkpoint_secs = snap.position_secs;
+            if let Some(track) = self.current_track().cloned() {
+                self.spawn_report_playback_event(
+                    track,
+                    "play",
+                    (snap.position_secs * 1000.0) as u64,
+                    "manual",
+                );
+            }
+        }
+
+        // 2. Official SoundCloud `POST /me/play-history` once actively played >= 1s
+        // (matching soundcloud.com `waitForPlayThreshold` = 1000ms), strictly once per session.
         if snap.status == PlaybackStatus::Playing
             && self.play_session_seq != 0
             && self.play_history_reported_seq != self.play_session_seq
@@ -3055,8 +3104,25 @@ impl rust_glass::App for SoundCloudApp {
             if snap.position_secs >= threshold_secs {
                 self.play_history_reported_seq = self.play_session_seq;
                 if let Some(track) = self.current_track().cloned() {
-                    self.record_track_played_official(track, (snap.position_secs * 1000.0) as u64);
+                    self.record_track_played_official(track);
                 }
+            }
+        }
+
+        // 3. Official EventGateway `checkpoint` every 30s while playing (`audioCheckpointInterval: 30000`)
+        if snap.status == PlaybackStatus::Playing
+            && self.play_session_seq != 0
+            && self.play_started_reported_seq == self.play_session_seq
+            && snap.position_secs - self.last_checkpoint_secs >= 30.0
+        {
+            self.last_checkpoint_secs = snap.position_secs;
+            if let Some(track) = self.current_track().cloned() {
+                self.spawn_report_playback_event(
+                    track,
+                    "checkpoint",
+                    (snap.position_secs * 1000.0) as u64,
+                    "auto",
+                );
             }
         }
 
@@ -3066,14 +3132,12 @@ impl rust_glass::App for SoundCloudApp {
                     && self.play_history_reported_seq != self.play_session_seq
                 {
                     self.play_history_reported_seq = self.play_session_seq;
-                    self.record_track_played_official(
-                        track.clone(),
-                        (snap.duration_secs * 1000.0) as u64,
-                    );
+                    self.record_track_played_official(track.clone());
                 }
+                // Official `AudioEventGenerator` emits `pause` at end-of-track (trigger: auto)
                 self.spawn_report_playback_event(
                     track,
-                    "finish",
+                    "pause",
                     (snap.duration_secs * 1000.0) as u64,
                     "auto",
                 );

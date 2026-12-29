@@ -632,6 +632,11 @@ impl SoundCloudClient {
         context_urn: Option<&str>,
     ) -> Result<()> {
         if !self.is_authenticated() || track.id == 0 {
+            tracing::info!(
+                "Skipping /me/play-history (auth={}, track_id={})",
+                self.is_authenticated(),
+                track.id
+            );
             return Ok(());
         }
         let payload = build_play_history_payload(track, context_urn);
@@ -693,6 +698,7 @@ impl SoundCloudClient {
             context_urn,
             trigger,
             self.anonymous_id(),
+            self.session_id(),
             &app_ver,
             now_ms,
             sent_at,
@@ -905,13 +911,16 @@ pub(crate) struct PlayHistoryPostPayload {
 }
 
 pub(crate) fn canonical_track_urn(track: &Track) -> String {
+    if track.id != 0 {
+        return format!("soundcloud:tracks:{}", track.id);
+    }
     track
         .urn
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("soundcloud:tracks:{}", track.id))
+        .unwrap_or_else(|| "soundcloud:tracks:0".to_string())
 }
 
 pub(crate) fn build_play_history_payload(
@@ -930,6 +939,7 @@ pub(crate) fn build_play_history_payload(
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct AudioTelemetryPayload {
     pub anonymous_id: String,
+    pub session_id: String,
     pub client_id: u64,
     pub ts: u64,
     pub url: String,
@@ -946,7 +956,7 @@ pub(crate) struct AudioTelemetryPayload {
     pub playhead_position: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub in_playlist: Option<String>,
-    pub protocol: String,
+    pub protocol: &'static str,
     pub player_type: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
@@ -986,6 +996,7 @@ pub(crate) fn build_audio_event_payload(
     context_urn: Option<&str>,
     trigger: &str,
     anonymous_id: &str,
+    session_id: &str,
     app_version: &str,
     ts_ms: u64,
     sent_at: String,
@@ -995,7 +1006,7 @@ pub(crate) fn build_audio_event_payload(
     let is_hq = track.has_hq_transcoding();
     let quality = if is_hq { "hq" } else { "sq" };
     let audio_quality_mode = if is_hq { "high" } else { "standard" };
-    let (protocol, preset) = track
+    let (protocol, player_type, preset) = track
         .media
         .as_ref()
         .and_then(|m| {
@@ -1005,15 +1016,18 @@ pub(crate) fn build_audio_event_payload(
                 .or_else(|| m.transcodings.first())
         })
         .map(|tc| {
-            let proto = if tc.format.protocol.trim().is_empty() {
-                "hls".to_string()
+            let raw_proto = tc.format.protocol.to_ascii_lowercase();
+            let (proto, ptype) = if raw_proto == "progressive" || raw_proto == "http" {
+                ("http", "MaestroHTML5")
+            } else if raw_proto.contains("encrypted") {
+                ("encrypted-hls", "MaestroHLSMSE")
             } else {
-                tc.format.protocol.clone()
+                ("hls", "MaestroHLSMSE")
             };
             let pr = (!tc.preset.trim().is_empty()).then(|| tc.preset.clone());
-            (proto, pr)
+            (proto, ptype, pr)
         })
-        .unwrap_or_else(|| ("hls".to_string(), None));
+        .unwrap_or(("hls", "MaestroHLSMSE", None));
 
     let in_playlist = context_urn
         .map(str::trim)
@@ -1038,8 +1052,9 @@ pub(crate) fn build_audio_event_payload(
     } else {
         None
     };
+    // Exact soundcloud.com pause_reason helper: `t || (userInitiated && "pause" === action ? "pause" : null)`
     let pause_reason = if action == "pause" && trigger == "manual" {
-        Some("user")
+        Some("pause")
     } else {
         None
     };
@@ -1050,6 +1065,7 @@ pub(crate) fn build_audio_event_payload(
             version: "v1.27.47",
             payload: AudioTelemetryPayload {
                 anonymous_id: anonymous_id.to_string(),
+                session_id: session_id.to_string(),
                 client_id: super::SC_WEB_CLIENT_APPLICATION_ID,
                 ts: ts_ms,
                 url: page_url,
@@ -1063,7 +1079,7 @@ pub(crate) fn build_audio_event_payload(
                 playhead_position: playhead_ms,
                 in_playlist,
                 protocol,
-                player_type: "html5",
+                player_type,
                 preset,
                 quality,
                 audio_quality_mode,
@@ -1294,11 +1310,12 @@ mod tests {
             &track,
             Some(4242),
             "play",
-            1200,
+            0,
             Some("soundcloud:playlists:555"),
             "manual",
             "111111-222222-333333-444444",
-            "1736000000",
+            "11111111-2222-4333-8444-555555555555",
+            "1798453537",
             1_735_000_000_000,
             "2026-12-29T15:38:00.000Z".to_string(),
             Some("oauth_tok".to_string()),
@@ -1309,12 +1326,18 @@ mod tests {
         assert_eq!(ev_json["events"][0]["event"], "audio");
         assert_eq!(ev_json["events"][0]["version"], "v1.27.47");
         assert_eq!(ev_json["events"][0]["payload"]["client_id"], 46941);
+        assert_eq!(
+            ev_json["events"][0]["payload"]["session_id"],
+            "11111111-2222-4333-8444-555555555555"
+        );
+        assert_eq!(ev_json["events"][0]["payload"]["player_type"], "MaestroHLSMSE");
+        assert_eq!(ev_json["events"][0]["payload"]["protocol"], "hls");
         assert_eq!(ev_json["events"][0]["payload"]["action"], "play");
         assert_eq!(ev_json["events"][0]["payload"]["track"], "soundcloud:tracks:987654321");
         assert_eq!(ev_json["events"][0]["payload"]["track_owner"], "soundcloud:users:777");
         assert_eq!(ev_json["events"][0]["payload"]["user"], "soundcloud:users:4242");
         assert_eq!(ev_json["events"][0]["payload"]["in_playlist"], "soundcloud:playlists:555");
-        assert_eq!(ev_json["events"][0]["payload"]["playhead_position"], 1200);
+        assert_eq!(ev_json["events"][0]["payload"]["playhead_position"], 0);
         assert_eq!(ev_json["events"][0]["payload"]["track_length"], 185_000);
         assert_eq!(ev_json["events"][0]["payload"]["track_authorization"], "auth_token_123");
 
@@ -1326,13 +1349,14 @@ mod tests {
             None,
             "manual",
             "111111-222222-333333-444444",
-            "1736000000",
+            "11111111-2222-4333-8444-555555555555",
+            "1798453537",
             1_735_000_005_000,
             "2026-12-29T15:38:05.000Z".to_string(),
             None,
         );
         let pause_json = serde_json::to_value(&pause_ev).unwrap();
         assert!(pause_json["events"][0]["payload"].get("track_authorization").is_none());
-        assert_eq!(pause_json["events"][0]["payload"]["pause_reason"], "user");
+        assert_eq!(pause_json["events"][0]["payload"]["pause_reason"], "pause");
     }
 }

@@ -13,7 +13,7 @@ use std::os::windows::process::CommandExt;
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const APP_NAME: &str = "SoundCloudDesktop";
-pub const APP_VERSION: &str = "0.1.16";
+pub const APP_VERSION: &str = "0.1.17";
 pub const APP_PUBLISHER: &str = "SoundCloudDesktop";
 pub const UNINSTALL_REG_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\SoundCloudDesktop";
