@@ -201,7 +201,6 @@ pub struct SoundCloudApp {
     lyrics_open: bool,
     lyrics_spring: Spring,
     lyrics_cache: HashMap<u64, LyricsLoadState>,
-    lyrics_offset_secs: f64,
     lyrics_view_state: LyricsViewState,
 
     // Playback & Queue
@@ -326,7 +325,6 @@ impl SoundCloudApp {
             lyrics_open: false,
             lyrics_spring: Spring::new(0.0),
             lyrics_cache: HashMap::new(),
-            lyrics_offset_secs: 0.0,
             lyrics_view_state: LyricsViewState::default(),
             queue: Vec::new(),
             queue_index: None,
@@ -1354,15 +1352,6 @@ impl SoundCloudApp {
                 AppAction::CloseLyricsMode => {
                     self.lyrics_open = false;
                 }
-                AppAction::RetryLyrics => {
-                    self.ensure_lyrics_loaded_for_current(true);
-                }
-                AppAction::AdjustLyricsOffset(delta) => {
-                    self.lyrics_offset_secs = (self.lyrics_offset_secs + delta).clamp(-15.0, 15.0);
-                    if self.lyrics_offset_secs.abs() < 0.05 {
-                        self.lyrics_offset_secs = 0.0;
-                    }
-                }
                 AppAction::RemoveSearchHistoryItem(query) => {
                     self.config.remove_search_history(&query);
                 }
@@ -2165,7 +2154,6 @@ impl SoundCloudApp {
         };
         self.queue_index = Some(idx);
         self.last_playback_error = None;
-        self.lyrics_offset_secs = 0.0;
         self.audio.play_track(
             track.clone(),
             self.config.audio_quality,
@@ -3356,12 +3344,13 @@ impl rust_glass::App for SoundCloudApp {
         });
         }
 
-        // 5b. Full-viewport Apple-Music-style Immersive Lyrics Mode ("Now Playing")
+        // 5b. Full-viewport Apple-Music-style Immersive Now Playing / Lyrics Mode
         if lyrics_presence > 0.01 {
             let cur_reposted = cur_tid
                 .map(|id| self.reposted_tracks.contains(&id))
                 .unwrap_or(false);
             let cur_lyrics = cur_tid.and_then(|id| self.lyrics_cache.get(&id));
+            let spectrum = self.audio.spectrum_bands();
             show_lyrics_overlay(
                 ctx,
                 lyrics_presence,
@@ -3371,11 +3360,11 @@ impl rust_glass::App for SoundCloudApp {
                 is_playing,
                 snap.bass_level,
                 snap.beat_pulse,
+                &spectrum,
                 self.config.reactive_background,
                 active_palette,
                 cur_liked,
                 cur_reposted,
-                self.lyrics_offset_secs,
                 &mut self.lyrics_view_state,
                 &pal,
                 i18n,

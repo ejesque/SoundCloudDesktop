@@ -77,7 +77,7 @@ pub enum LyricsLoadState {
     Loading,
     Ready(TrackLyrics),
     NotFound,
-    Error(String),
+    Error(#[allow(dead_code)] String),
 }
 
 #[derive(Debug, Deserialize)]

@@ -5,11 +5,17 @@ use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream};
 use parking_lot::Mutex;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Minimum ring buffer capacity in seconds of stereo f32 PCM.
 /// 6 seconds gives generous jitter headroom on top of the ~1.2s pre-buffer with zero reallocations.
 pub const RING_BUFFER_SECONDS: usize = 6;
+
+/// Real-time audio spectrum band count (logarithmically spaced from ~45 Hz to ~13.5 kHz).
+pub const SPECTRUM_BANDS: usize = 28;
+/// Power-of-two FFT window size (~21ms at 48 kHz) for crisp sub-bass & treble separation.
+const SPECTRUM_FFT_SIZE: usize = 1024;
+const SPECTRUM_RING_MASK: usize = SPECTRUM_FFT_SIZE - 1;
 
 struct ProducerState {
     producer: Producer<f32>,
@@ -55,6 +61,9 @@ pub struct AudioSharedBuffer {
     bass_bits: AtomicU32,
     /// Sharp-attack / smooth-decay beat onset impulse (0.0..=1.0) stored as f32 bits.
     beat_bits: AtomicU32,
+    /// Lock-free circular mono sample tap for real-time FFT spectrum visualizer (zero audio-thread allocs).
+    scope_ring: Box<[AtomicU32; SPECTRUM_FFT_SIZE]>,
+    scope_write_pos: AtomicUsize,
 }
 
 #[derive(Clone, Copy)]
@@ -220,6 +229,8 @@ pub struct AudioConsumer {
     bass_avg: f32,
     /// Sharp-attack / smooth-decay beat onset impulse (0.0..=1.0).
     beat_env: f32,
+    /// Local write cursor mirrored to `shared.scope_write_pos` once per audio callback.
+    local_scope_pos: usize,
 }
 
 impl AudioSharedBuffer {
@@ -258,6 +269,8 @@ impl AudioSharedBuffer {
             level_bits: AtomicU32::new(0.0f32.to_bits()),
             bass_bits: AtomicU32::new(0.0f32.to_bits()),
             beat_bits: AtomicU32::new(0.0f32.to_bits()),
+            scope_ring: Box::new(std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits()))),
+            scope_write_pos: AtomicUsize::new(0),
         });
 
         let audio_consumer = AudioConsumer {
@@ -276,6 +289,7 @@ impl AudioSharedBuffer {
             smoothed_bass: 0.0,
             bass_avg: 0.0,
             beat_env: 0.0,
+            local_scope_pos: 0,
         };
 
         (shared, audio_consumer)
@@ -309,6 +323,8 @@ impl AudioSharedBuffer {
             level_bits: AtomicU32::new(0.0f32.to_bits()),
             bass_bits: AtomicU32::new(0.0f32.to_bits()),
             beat_bits: AtomicU32::new(0.0f32.to_bits()),
+            scope_ring: Box::new(std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits()))),
+            scope_write_pos: AtomicUsize::new(0),
         }
     }
 
@@ -452,6 +468,111 @@ impl AudioSharedBuffer {
     pub fn beat_pulse(&self) -> f32 {
         f32::from_bits(self.beat_bits.load(Ordering::Relaxed))
     }
+
+    /// Computes live `SPECTRUM_BANDS` logarithmically spaced frequency bars (`0.0..=1.0`)
+    /// from the latest `SPECTRUM_FFT_SIZE` mono PCM samples via a Hann-windowed radix-2 FFT.
+    /// Called only on the UI thread when the frequency visualizer is visible.
+    pub fn spectrum_bands(&self) -> [f32; SPECTRUM_BANDS] {
+        if !self.is_playing.load(Ordering::Acquire) || self.muted.load(Ordering::Relaxed) {
+            return [0.0; SPECTRUM_BANDS];
+        }
+        let end = self.scope_write_pos.load(Ordering::Acquire);
+        let mut re = [0.0_f32; SPECTRUM_FFT_SIZE];
+        let mut im = [0.0_f32; SPECTRUM_FFT_SIZE];
+
+        let inv_n_minus_1 = 1.0 / (SPECTRUM_FFT_SIZE - 1) as f32;
+        for i in 0..SPECTRUM_FFT_SIZE {
+            let ring_idx = (end + i) & SPECTRUM_RING_MASK;
+            let sample = f32::from_bits(self.scope_ring[ring_idx].load(Ordering::Relaxed));
+            let hann = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 * inv_n_minus_1).cos());
+            re[i] = sample * hann;
+        }
+
+        fft_radix2_in_place(&mut re, &mut im);
+
+        let sr = self.output_sample_rate.max(8000) as f32;
+        let half = SPECTRUM_FFT_SIZE / 2;
+        let bin_hz = sr / SPECTRUM_FFT_SIZE as f32;
+        let min_hz = 45.0_f32;
+        let max_hz = (sr * 0.44).min(13_500.0_f32);
+        let ratio = max_hz / min_hz;
+        let norm = 2.0 / (SPECTRUM_FFT_SIZE as f32 * 0.5);
+
+        let mut bands = [0.0_f32; SPECTRUM_BANDS];
+        for (b, slot) in bands.iter_mut().enumerate() {
+            let f_lo = min_hz * ratio.powf(b as f32 / SPECTRUM_BANDS as f32);
+            let f_hi = min_hz * ratio.powf((b + 1) as f32 / SPECTRUM_BANDS as f32);
+            let k_lo = ((f_lo / bin_hz).floor() as usize).clamp(1, half - 1);
+            let k_hi = ((f_hi / bin_hz).ceil() as usize).clamp(k_lo + 1, half);
+
+            let mut sum_sq = 0.0_f32;
+            let mut peak_mag = 0.0_f32;
+            for k in k_lo..k_hi {
+                let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() * norm;
+                sum_sq += mag * mag;
+                peak_mag = peak_mag.max(mag);
+            }
+            let rms = (sum_sq / (k_hi - k_lo).max(1) as f32).sqrt();
+            let energy = peak_mag * 0.65 + rms * 0.35;
+
+            // Perceptual pink-noise tilt so mid/high frequencies sparkle naturally beside bass
+            let tilt = 1.0 + (b as f32 / (SPECTRUM_BANDS - 1) as f32).powf(1.15) * 1.45;
+            let db = 20.0 * (energy * tilt).max(1e-6).log10();
+            // Map roughly -54 dB .. -4 dB into 0.0 .. 1.0 with slight punch curve
+            let v = ((db + 54.0) / 50.0).clamp(0.0, 1.0);
+            *slot = v.powf(1.18);
+        }
+        bands
+    }
+}
+
+/// Iterative in-place Cooley-Tukey radix-2 FFT (power-of-two length, zero heap allocations).
+fn fft_radix2_in_place(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n);
+
+    // Bit-reversal permutation
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let angle = -2.0 * std::f32::consts::PI / len as f32;
+        let wlen_re = angle.cos();
+        let wlen_im = angle.sin();
+        let mut i = 0usize;
+        while i < n {
+            let mut w_re = 1.0_f32;
+            let mut w_im = 0.0_f32;
+            for k in 0..half {
+                let u_re = re[i + k];
+                let u_im = im[i + k];
+                let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
+                let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
+                re[i + k] = u_re + v_re;
+                im[i + k] = u_im + v_im;
+                re[i + k + half] = u_re - v_re;
+                im[i + k + half] = u_im - v_im;
+                let next_re = w_re * wlen_re - w_im * wlen_im;
+                w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_re;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
 }
 
 impl AudioConsumer {
@@ -541,7 +662,7 @@ impl AudioConsumer {
                 self.current_gain -= gain_ramp_step;
             }
 
-            let (out_l, out_r) = if playing && self.consumer.slots() >= 2 {
+            let (out_l, out_r, scope_mono) = if playing && self.consumer.slots() >= 2 {
                 // Soft fade-in envelope when recovering from underrun or initial start
                 if self.underrun_gain < 1.0 {
                     self.underrun_gain = (self.underrun_gain + resume_ramp_step).min(1.0);
@@ -565,7 +686,12 @@ impl AudioConsumer {
                 let r = soft_limit(raw_r * eff_gain);
                 self.last_l = l;
                 self.last_r = r;
-                (l, r)
+                let viz_mono = if muted {
+                    0.0
+                } else {
+                    (raw_l + raw_r) * 0.5 * self.underrun_gain
+                };
+                (l, r, viz_mono)
             } else {
                 // Paused or temporary underrun: decay last output smoothly to 0.0 (zero click!)
                 if playing {
@@ -580,8 +706,12 @@ impl AudioConsumer {
                 if self.last_r.abs() < 1e-6 {
                     self.last_r = 0.0;
                 }
-                (self.last_l, self.last_r)
+                (self.last_l, self.last_r, 0.0)
             };
+
+            let scope_idx = self.local_scope_pos & SPECTRUM_RING_MASK;
+            self.shared.scope_ring[scope_idx].store(scope_mono.to_bits(), Ordering::Relaxed);
+            self.local_scope_pos = self.local_scope_pos.wrapping_add(1);
 
             peak = peak.max(out_l.abs()).max(out_r.abs());
             let mono = (out_l + out_r) * 0.5;
@@ -594,6 +724,10 @@ impl AudioConsumer {
 
             write_stereo_frame(frame, out_channels, out_l, out_r);
         }
+
+        self.shared
+            .scope_write_pos
+            .store(self.local_scope_pos & SPECTRUM_RING_MASK, Ordering::Release);
 
         if frames_consumed > 0 {
             self.shared
@@ -1013,5 +1147,54 @@ mod tests {
         for &s in &out_eq {
             assert!(s.is_finite() && s.abs() <= 1.0, "EQ output out of [-1, 1]: {s}");
         }
+    }
+
+    #[test]
+    fn spectrum_analyzer_separates_bass_and_treble_frequencies() {
+        let rate = 48_000u32;
+        let frames = 2048usize;
+
+        let run_sine = |freq_hz: f32| -> [f32; SPECTRUM_BANDS] {
+            let mut buf = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = (2.0 * std::f32::consts::PI * freq_hz * (i as f32) / (rate as f32)).sin()
+                    * 0.5;
+                buf.push(s);
+                buf.push(s);
+            }
+            let (sh, mut c) = AudioSharedBuffer::create_pair(rate, 0.8, false);
+            sh.try_push_stereo_samples(&buf);
+            sh.set_playing(true);
+            let mut out = vec![0.0f32; frames * 2];
+            c.fill_output(&mut out, 2);
+            sh.spectrum_bands()
+        };
+
+        let bass = run_sine(120.0);
+        let treble = run_sine(4000.0);
+
+        let bass_peak_idx = bass
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap();
+        let treble_peak_idx = treble
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap();
+
+        assert!(
+            bass_peak_idx < 10 && bass[bass_peak_idx] > 0.5,
+            "120 Hz sine should peak in low bands (idx={bass_peak_idx}, val={:.3})",
+            bass[bass_peak_idx]
+        );
+        assert!(
+            treble_peak_idx > 16 && treble[treble_peak_idx] > 0.5,
+            "4 kHz sine should peak in high bands (idx={treble_peak_idx}, val={:.3})",
+            treble[treble_peak_idx]
+        );
     }
 }

@@ -1,25 +1,27 @@
 use crate::assets::{Assets, Icon as AppIcon};
+use crate::audio::output::SPECTRUM_BANDS;
 use crate::i18n::I18n;
 use crate::image_cache::ImageCache;
 use crate::lyrics::{LyricLine, LyricWord, LyricsLoadState, TrackLyrics};
 use crate::models::Track;
 use crate::ui::actions::AppAction;
-use crate::ui::components::{action_button, clickable_text, icon_button_png, paint_artwork, static_text};
+use crate::ui::components::{clickable_text, icon_button_png, paint_artwork, static_text};
 use crate::ui::theme::{
     NAVBAR_HEIGHT, NAVBAR_TOP_MARGIN, PLAYER_BAR_BOTTOM_MARGIN, PLAYER_BAR_HEIGHT, SC_ORANGE,
-    SC_ORANGE_HOVER, SoundCloudPalette, rgba8, style_body, style_display,
-    style_heading, style_small, style_small_bold,
+    SC_ORANGE_HOVER, SoundCloudPalette, rgba8, style_heading, style_small_bold,
 };
 use rust_glass::prelude::*;
-use rust_glass::text::Weight;
+use rust_glass::text::{TextAlign, Weight};
 
-/// Persistent UI animation & scroll state for the immersive Lyrics mode.
+/// Persistent UI animation, scroll, and frequency-spectrum state for the immersive Now Playing / Lyrics mode.
 pub struct LyricsViewState {
     pub scroll_y: f32,
     pub scroll_spring: Spring,
+    pub split_spring: Spring,
     pub manual_scroll_until: f64,
     pub last_track_id: Option<u64>,
     pub last_active_line: Option<usize>,
+    pub smoothed_spectrum: [f32; SPECTRUM_BANDS],
 }
 
 impl Default for LyricsViewState {
@@ -27,9 +29,11 @@ impl Default for LyricsViewState {
         Self {
             scroll_y: 0.0,
             scroll_spring: Spring::new(0.0),
+            split_spring: Spring::new(0.0),
             manual_scroll_until: 0.0,
             last_track_id: None,
             last_active_line: None,
+            smoothed_spectrum: [0.0; SPECTRUM_BANDS],
         }
     }
 }
@@ -44,11 +48,30 @@ impl LyricsViewState {
             self.manual_scroll_until = 0.0;
         }
     }
+
+    fn update_spectrum(&mut self, raw: &[f32; SPECTRUM_BANDS], is_playing: bool, dt: f32) {
+        let dt = dt.clamp(0.001, 0.08);
+        let attack = 1.0 - (-dt * 28.0).exp();
+        let release = 1.0 - (-dt * 9.0).exp();
+        for i in 0..SPECTRUM_BANDS {
+            let target = if is_playing {
+                raw[i].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cur = self.smoothed_spectrum[i];
+            let k = if target > cur { attack } else { release };
+            let next = cur + (target - cur) * k;
+            self.smoothed_spectrum[i] = if next < 0.002 { 0.0 } else { next };
+        }
+    }
 }
 
-/// Full-viewport Apple-Music-style immersive Lyrics Mode ("Now Playing").
-/// Renders smoothly between the floating top navbar and floating bottom player bar so
-/// play/pause, scrubbing, volume, and window controls remain instantly usable.
+/// Full-viewport Apple-Music-style immersive Now Playing & Synced Lyrics Mode.
+/// - When synced or plain lyrics are available, smoothly splits into cover + live frequency
+///   spectrum wave on the left and real-time word/letter highlighted lyrics on the right.
+/// - When lyrics are loading, instrumental, or unavailable, smoothly centers the cover art,
+///   wrapped track title, artist, and wide live frequency spectrum visualizer dead-center.
 #[allow(clippy::too_many_arguments)]
 pub fn show_lyrics_overlay(
     ctx: &mut Context,
@@ -59,11 +82,11 @@ pub fn show_lyrics_overlay(
     is_playing: bool,
     bass_level: f32,
     beat_pulse: f32,
+    spectrum: &[f32; SPECTRUM_BANDS],
     reactive_bg: bool,
     active_palette: Option<[Color; 3]>,
     is_liked: bool,
     is_reposted: bool,
-    offset_secs: f64,
     view_state: &mut LyricsViewState,
     pal: &SoundCloudPalette,
     i18n: I18n,
@@ -77,11 +100,13 @@ pub fn show_lyrics_overlay(
 
     let track_id = current_track.map(|t| t.id);
     view_state.reset_for_track(track_id);
+    view_state.update_spectrum(spectrum, is_playing, ctx.dt);
 
     let screen = ctx.screen;
     let top_y = NAVBAR_TOP_MARGIN + NAVBAR_HEIGHT + 8.0;
-    let bot_y = (screen.max.y - PLAYER_BAR_HEIGHT - PLAYER_BAR_BOTTOM_MARGIN - 8.0).max(top_y + 200.0);
-    let slide_offset = (1.0 - presence) * 28.0;
+    let bot_y =
+        (screen.max.y - PLAYER_BAR_HEIGHT - PLAYER_BAR_BOTTOM_MARGIN - 8.0).max(top_y + 200.0);
+    let slide_offset = (1.0 - presence) * 26.0;
 
     // 1. Full-screen atmospheric obsidian & living cover-art backdrop on Order::Content
     //    (sits above main scroll region and cleanly BELOW floating top navbar & bottom player bar)
@@ -90,9 +115,9 @@ pub fn show_lyrics_overlay(
     {
         let mut p = ctx.painter(bg_layer, screen);
         let veil = if pal.is_dark {
-            rgba8(4, 4, 7, 242).fade(presence)
+            rgba8(4, 4, 7, 244).fade(presence)
         } else {
-            rgba8(14, 14, 20, 236).fade(presence)
+            rgba8(14, 14, 20, 238).fade(presence)
         };
         p.fill(screen, 0.0, veil);
 
@@ -137,7 +162,7 @@ pub fn show_lyrics_overlay(
         );
     }
 
-    // 2. Interactive Lyrics Stage inside the viewport between navbar & player bar
+    // 2. Interactive Now Playing / Lyrics Stage between navbar & player bar
     let stage_rect = Rect {
         min: vec2(screen.min.x, top_y + slide_offset),
         max: vec2(screen.max.x, bot_y + slide_offset),
@@ -146,7 +171,7 @@ pub fn show_lyrics_overlay(
     let mut ui = Ui::new(ctx, stage_layer, Id::new("sc_lyrics_stage_ui"), stage_rect);
     ui.opacity = presence;
 
-    // Subtle close button anchored top-right inside the Lyrics stage
+    // Subtle close button anchored top-right inside the stage
     let close_rect = Rect::from_min_size(
         vec2(stage_rect.max.x - 54.0, stage_rect.min.y + 12.0),
         Vec2::splat(34.0),
@@ -170,16 +195,16 @@ pub fn show_lyrics_overlay(
     });
 
     let Some(track) = current_track else {
-        let empty_r = Rect::from_center_size(stage_rect.center(), vec2(360.0, 90.0));
+        let empty_r = Rect::from_center_size(stage_rect.center(), vec2(380.0, 90.0));
         ui.in_rect("lyrics_empty_track", empty_r, |ui| {
             ui.horizontal_centered(|ui| {
                 static_text(
                     ui,
                     i18n.t(
-                        "Включите любой трек, чтобы открыть режим текста",
-                        "Play any track to open Lyrics mode",
+                        "Включите любой трек, чтобы открыть полноэкранный режим",
+                        "Play any track to open Now Playing mode",
                     ),
-                    style_heading(),
+                    style_heading().wrap(360.0).align(TextAlign::Center),
                     rgba8(215, 215, 228, 220),
                 );
             });
@@ -187,110 +212,208 @@ pub fn show_lyrics_overlay(
         return;
     };
 
-    let pad_x = (stage_rect.width() * 0.06).clamp(28.0, 88.0);
+    let pad_x = (stage_rect.width() * 0.055).clamp(28.0, 84.0);
     let inner = Rect {
-        min: vec2(stage_rect.min.x + pad_x, stage_rect.min.y + 20.0),
-        max: vec2(stage_rect.max.x - pad_x, stage_rect.max.y - 18.0),
+        min: vec2(stage_rect.min.x + pad_x, stage_rect.min.y + 18.0),
+        max: vec2(stage_rect.max.x - pad_x, stage_rect.max.y - 16.0),
     };
     let wide = inner.width() >= 760.0;
 
+    let ready_lyrics = match lyrics_state {
+        Some(LyricsLoadState::Ready(l)) if l.has_synced() || l.has_plain() => Some(l),
+        _ => None,
+    };
+    let is_loading = matches!(lyrics_state, None | Some(LyricsLoadState::Loading));
+    let has_lyrics_panel = ready_lyrics.is_some();
+
+    let split_target = if has_lyrics_panel && wide { 1.0 } else { 0.0 };
+    if view_state.split_spring.step(
+        split_target,
+        ui.ctx.tuning(Tuning::new(0.42, 0.90)),
+        ui.ctx.dt,
+    ) {
+        ui.ctx.request_repaint();
+    }
+    let split_t = view_state.split_spring.value.clamp(0.0, 1.0);
+
     if wide {
         let gap = (inner.width() * 0.05).clamp(28.0, 64.0);
-        let left_w = (inner.width() * 0.37).clamp(280.0, 420.0);
-        let right_w = (inner.width() - left_w - gap).max(320.0);
+        let split_left_w = (inner.width() * 0.37).clamp(290.0, 420.0);
+        let center_w = inner.width().min(500.0);
+        let col_w = center_w + (split_left_w - center_w) * split_t;
+        let center_x = inner.center().x - col_w * 0.5;
+        let split_x = inner.min.x;
+        let cur_x = center_x + (split_x - center_x) * split_t;
 
-        let left_rect = Rect::from_min_size(inner.min, vec2(left_w, inner.height()));
-        let right_rect = Rect::from_min_size(
-            vec2(inner.min.x + left_w + gap, inner.min.y),
-            vec2(right_w, inner.height()),
-        );
+        let art_col_rect = Rect::from_min_size(vec2(cur_x, inner.min.y), vec2(col_w, inner.height()));
+        let centered_mode = split_t < 0.45;
 
-        paint_left_artwork_column(
+        paint_artwork_and_spectrum_column(
             &mut ui,
-            left_rect,
+            art_col_rect,
             track,
             active_palette,
+            &view_state.smoothed_spectrum,
             is_liked,
             is_reposted,
-            offset_secs,
+            centered_mode,
+            is_loading,
             pal,
-            i18n,
             assets,
             images,
             actions,
         );
 
-        paint_right_lyrics_column(
+        if let Some(lyrics) = ready_lyrics {
+            if split_t > 0.04 {
+                let right_w = (inner.width() - split_left_w - gap).max(320.0);
+                let slide_x = (1.0 - split_t) * 28.0;
+                let right_rect = Rect::from_min_size(
+                    vec2(inner.min.x + split_left_w + gap + slide_x, inner.min.y),
+                    vec2(right_w, inner.height()),
+                );
+                ui.opacity *= split_t;
+                paint_lyrics_panel(
+                    &mut ui,
+                    right_rect,
+                    lyrics,
+                    position_secs,
+                    view_state,
+                    i18n,
+                    actions,
+                );
+            }
+        }
+    } else if let Some(lyrics) = ready_lyrics {
+        // Narrow window with lyrics: compact header + spectrum + lyrics stream below
+        let top_h = 152.0;
+        let top_rect = Rect::from_min_size(inner.min, vec2(inner.width(), top_h));
+        let bot_rect = Rect::from_min_size(
+            vec2(inner.min.x, inner.min.y + top_h + 10.0),
+            vec2(inner.width(), (inner.height() - top_h - 10.0).max(160.0)),
+        );
+        paint_compact_header(
             &mut ui,
-            right_rect,
-            lyrics_state,
-            position_secs + offset_secs,
-            offset_secs,
-            is_playing,
-            view_state,
+            top_rect,
+            track,
+            active_palette,
+            &view_state.smoothed_spectrum,
+            is_liked,
             pal,
-            i18n,
             assets,
+            images,
+            actions,
+        );
+        paint_lyrics_panel(
+            &mut ui,
+            bot_rect,
+            lyrics,
+            position_secs,
+            view_state,
+            i18n,
             actions,
         );
     } else {
-        // Compact stacked layout for narrow windows
-        let top_h = 128.0;
-        let top_rect = Rect::from_min_size(inner.min, vec2(inner.width(), top_h));
-        let bot_rect = Rect::from_min_size(
-            vec2(inner.min.x, inner.min.y + top_h + 14.0),
-            vec2(inner.width(), (inner.height() - top_h - 14.0).max(160.0)),
+        // Narrow window without lyrics: everything centered cleanly!
+        let center_w = inner.width().min(440.0);
+        let art_col_rect = Rect::from_min_size(
+            vec2(inner.center().x - center_w * 0.5, inner.min.y),
+            vec2(center_w, inner.height()),
         );
-        paint_compact_header(&mut ui, top_rect, track, is_liked, offset_secs, pal, assets, images, actions);
-        paint_right_lyrics_column(
+        paint_artwork_and_spectrum_column(
             &mut ui,
-            bot_rect,
-            lyrics_state,
-            position_secs + offset_secs,
-            offset_secs,
-            is_playing,
-            view_state,
+            art_col_rect,
+            track,
+            active_palette,
+            &view_state.smoothed_spectrum,
+            is_liked,
+            is_reposted,
+            true,
+            is_loading,
             pal,
-            i18n,
             assets,
+            images,
             actions,
         );
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_left_artwork_column(
+fn paint_artwork_and_spectrum_column(
     ui: &mut Ui,
     bounds: Rect,
     track: &Track,
     active_palette: Option<[Color; 3]>,
+    spectrum: &[f32; SPECTRUM_BANDS],
     is_liked: bool,
     is_reposted: bool,
-    offset_secs: f64,
+    centered: bool,
+    is_loading_lyrics: bool,
     pal: &SoundCloudPalette,
-    i18n: I18n,
     assets: &mut Assets,
     images: &mut ImageCache,
     actions: &mut Vec<AppAction>,
 ) {
-    let art_sz = (bounds.width().min(bounds.height() - 175.0)).clamp(200.0, 336.0);
-    let block_h = art_sz + 132.0;
-    let start_y = (bounds.center().y - block_h * 0.5).max(bounds.min.y + 8.0);
-    let art_x = bounds.center().x - art_sz * 0.5;
-    let col_rect = Rect::from_min_size(vec2(art_x, start_y), vec2(art_sz, block_h));
+    let text_align = if centered {
+        TextAlign::Center
+    } else {
+        TextAlign::Left
+    };
+    let text_w = if centered {
+        bounds.width().clamp(260.0, 460.0)
+    } else {
+        bounds.width().clamp(240.0, 360.0)
+    };
 
-    let glow_col = active_palette.map(|p| p[0]).unwrap_or(SC_ORANGE);
+    // Pre-measure wrapped Track Title & Artist so long titles wrap cleanly across multiple lines
+    // without EVER truncating with "..." or colliding with the spectrum wave!
+    let title_style = TextStyle::new(if centered { 24.0 } else { 21.0 })
+        .weight(Weight::Bold)
+        .wrap(text_w)
+        .align(text_align);
+    let artist_style = TextStyle::new(if centered { 16.0 } else { 15.0 })
+        .weight(Weight::Semibold)
+        .wrap(text_w)
+        .align(text_align);
+    let title_h = ui.layout_text(&track.title, &title_style).size.y.clamp(26.0, 96.0);
+    let artist_h = ui
+        .layout_text(track.artist_name(), &artist_style)
+        .size
+        .y
+        .clamp(20.0, 48.0);
 
-    ui.in_rect("lyrics_left_col", col_rect, |ui| {
-        ui.spacing = 12.0;
-        let art_rect = Rect::from_min_size(ui.next_pos(), Vec2::splat(art_sz));
+    let wave_h = if centered { 70.0 } else { 52.0 };
+    let extra_h = title_h + artist_h + wave_h + 78.0 + if is_loading_lyrics { 28.0 } else { 0.0 };
+    let max_art = if centered { 340.0 } else { 300.0 };
+    let art_sz = (bounds.width().min(bounds.height() - extra_h)).clamp(160.0, max_art);
+
+    let block_w = text_w.max(art_sz);
+    let block_h = art_sz + extra_h;
+    let start_y = (bounds.center().y - block_h * 0.5).max(bounds.min.y + 4.0);
+    let start_x = bounds.center().x - block_w * 0.5;
+    let col_rect = Rect::from_min_size(vec2(start_x, start_y), vec2(block_w, block_h));
+
+    let glow_primary = active_palette.map(|p| p[0]).unwrap_or(SC_ORANGE);
+    let glow_secondary = active_palette.map(|p| p[1]).unwrap_or(SC_ORANGE_HOVER);
+
+    ui.in_rect("lyrics_art_col", col_rect, |ui| {
+        ui.spacing = 10.0;
+
+        // 1. Cover artwork (centered inside block when centered, left-aligned when split)
+        let art_x = if centered {
+            col_rect.center().x - art_sz * 0.5
+        } else {
+            col_rect.min.x
+        };
+        let art_row = ui.allocate(vec2(block_w, art_sz));
+        let art_rect = Rect::from_min_size(vec2(art_x, art_row.min.y), Vec2::splat(art_sz));
         {
             let mut p = ui.painter();
             p.shadow(
                 art_rect.translate(vec2(0.0, 14.0)),
                 Corner::Radius(20.0),
                 44.0,
-                glow_col.alpha(0.32),
+                glow_primary.alpha(0.34),
             );
             p.shadow(
                 art_rect.translate(vec2(0.0, 10.0)),
@@ -300,51 +423,84 @@ fn paint_left_artwork_column(
             );
         }
         let art_url = track.artwork_500();
-        let (_, art_resp) =
-            paint_artwork(ui, images, art_url.as_deref(), Vec2::splat(art_sz), 18.0, pal);
-        if art_resp.clicked {
+        let mut art_clicked = false;
+        ui.in_rect("lyrics_art_box", art_rect, |ui| {
+            let (_, art_resp) =
+                paint_artwork(ui, images, art_url.as_deref(), Vec2::splat(art_sz), 18.0, pal);
+            art_clicked = art_resp.clicked;
+        });
+        if art_clicked {
             actions.push(AppAction::CloseLyricsMode);
             actions.push(AppAction::OpenTrack(track.clone()));
         }
 
-        ui.space(6.0);
+        ui.space(4.0);
 
-        if clickable_text(
-            ui,
-            &track.title,
-            TextStyle::new(22.0).weight(Weight::Bold).truncate(art_sz),
-            Color::WHITE,
-            Some(SC_ORANGE_HOVER),
-            false,
-        )
-        .clicked
+        // 2. Wrapped Track Title (full text, multi-line wrap, NEVER truncated with "...")
+        let title_x = if centered {
+            col_rect.center().x - text_w * 0.5
+        } else {
+            col_rect.min.x
+        };
+        let title_row = ui.allocate(vec2(block_w, title_h));
+        let title_box = Rect::from_min_size(vec2(title_x, title_row.min.y), vec2(text_w, title_h));
+        let title_resp = ui.interact(ui.make_id("lyrics_track_title"), title_box, Sense::Click);
+        if title_resp.hovered {
+            ui.ctx.set_cursor_pointer();
+        }
+        let title_layout = ui.layout_text(&track.title, &title_style);
         {
+            let mut p = ui.painter();
+            p.text(
+                title_box.min,
+                &title_layout,
+                if title_resp.hovered {
+                    SC_ORANGE_HOVER
+                } else {
+                    Color::WHITE
+                },
+            );
+        }
+        if title_resp.clicked {
             actions.push(AppAction::CloseLyricsMode);
             actions.push(AppAction::OpenTrack(track.clone()));
         }
 
-        if clickable_text(
-            ui,
-            track.artist_name(),
-            TextStyle::new(15.0).weight(Weight::Semibold).truncate(art_sz),
-            rgba8(206, 206, 222, 220),
-            Some(Color::WHITE),
-            true,
-        )
-        .clicked
+        // 3. Artist Name (also wraps cleanly)
+        let artist_row = ui.allocate(vec2(block_w, artist_h));
+        let artist_box =
+            Rect::from_min_size(vec2(title_x, artist_row.min.y), vec2(text_w, artist_h));
+        let artist_resp = ui.interact(ui.make_id("lyrics_track_artist"), artist_box, Sense::Click);
+        if artist_resp.hovered {
+            ui.ctx.set_cursor_pointer();
+        }
+        let artist_layout = ui.layout_text(track.artist_name(), &artist_style);
         {
+            let mut p = ui.painter();
+            p.text(
+                artist_box.min,
+                &artist_layout,
+                if artist_resp.hovered {
+                    Color::WHITE
+                } else {
+                    rgba8(204, 204, 222, 220)
+                },
+            );
+        }
+        if artist_resp.clicked {
             if let Some(ref u) = track.user {
                 actions.push(AppAction::CloseLyricsMode);
                 actions.push(AppAction::OpenUser(u.clone()));
             }
         }
 
-        ui.space(4.0);
-
-        // Action row: Like + Repost + Sync Offset fine-tune pill
-        let bar_r = ui.allocate(vec2(art_sz, 34.0));
-        ui.row_in_rect("lyrics_left_actions", bar_r, |ui| {
-            ui.spacing = 8.0;
+        // 4. Compact Like & Repost icons (no manual +/- offset buttons!)
+        let actions_r = ui.allocate(vec2(block_w, 34.0));
+        ui.row_in_rect("lyrics_art_actions", actions_r, |ui| {
+            ui.spacing = 10.0;
+            if centered {
+                ui.spacer();
+            }
             if icon_button_png(
                 ui,
                 assets,
@@ -388,11 +544,117 @@ fn paint_left_artwork_column(
             {
                 actions.push(AppAction::ToggleRepostTrack(track.clone()));
             }
-
-            ui.spacer();
-            paint_sync_offset_pill(ui, offset_secs, i18n, actions);
+            if centered {
+                ui.spacer();
+            }
         });
+
+        ui.space(2.0);
+
+        // 5. Live Frequency Spectrum Visualizer Wave (reacts to real FFT audio bands!)
+        let wave_w = if centered {
+            block_w.clamp(280.0, 440.0)
+        } else {
+            art_sz.max(240.0).min(block_w)
+        };
+        let wave_row = ui.allocate(vec2(block_w, wave_h));
+        let wave_x = if centered {
+            col_rect.center().x - wave_w * 0.5
+        } else {
+            col_rect.min.x
+        };
+        let wave_rect = Rect::from_min_size(vec2(wave_x, wave_row.min.y), vec2(wave_w, wave_h));
+        paint_spectrum_wave(ui, wave_rect, spectrum, glow_primary, glow_secondary);
+
+        // 6. Discreet tiny spinner ONLY while fetching lyrics (vanishes cleanly if unavailable)
+        if is_loading_lyrics {
+            let sp_row = ui.allocate(vec2(block_w, 22.0));
+            ui.row_in_rect("lyrics_subtle_loading", sp_row, |ui| {
+                if centered {
+                    ui.spacer();
+                }
+                ui.add(Spinner::new().size(15.0));
+                if centered {
+                    ui.spacer();
+                }
+            });
+        }
     });
+}
+
+/// Paints a smooth, frequency-reactive audio spectrum wave (28 logarithmic FFT bands)
+/// with subtle cover-colored glow and soft mirrored lower reflection.
+fn paint_spectrum_wave(
+    ui: &mut Ui,
+    bounds: Rect,
+    spectrum: &[f32; SPECTRUM_BANDS],
+    accent_a: Color,
+    accent_b: Color,
+) {
+    let n = SPECTRUM_BANDS;
+    let gap = 3.5_f32;
+    let total_gap = gap * (n - 1) as f32;
+    let bar_w = ((bounds.width() - total_gap) / n as f32).clamp(3.0, 12.0);
+    let used_w = bar_w * n as f32 + total_gap;
+    let start_x = bounds.center().x - used_w * 0.5;
+    // Slight asymmetric split: 70% upward jump, 30% soft lower reflection
+    let axis_y = bounds.min.y + bounds.height() * 0.68;
+    let max_up = (axis_y - bounds.min.y - 4.0).max(12.0);
+    let max_down = (bounds.max.y - axis_y - 3.0).max(6.0);
+
+    // 3-tap spatial smoothing so neighboring frequency bars flow like a living wave
+    let mut wave = [0.0_f32; SPECTRUM_BANDS];
+    for i in 0..n {
+        let prev = if i > 0 { spectrum[i - 1] } else { spectrum[i] };
+        let next = if i + 1 < n { spectrum[i + 1] } else { spectrum[i] };
+        wave[i] = (prev * 0.16 + spectrum[i] * 0.68 + next * 0.16).clamp(0.0, 1.0);
+    }
+
+    // Blend cover palette subtly with warm SoundCloud energy so monochrome covers still glow vividly
+    let left_col = accent_a.lerp(SC_ORANGE, 0.42);
+    let right_col = accent_b.lerp(rgba8(255, 168, 118, 255), 0.46);
+
+    let op = ui.opacity;
+    let mut p = ui.painter();
+
+    // Subtle hairline axis glow
+    p.line(
+        vec2(start_x, axis_y),
+        vec2(start_x + used_w, axis_y),
+        1.0,
+        Color::white(0.08 * op),
+    );
+
+    for (i, &val) in wave.iter().enumerate() {
+        let t = i as f32 / (n - 1).max(1) as f32;
+        let x = start_x + i as f32 * (bar_w + gap);
+
+        let up_h = (3.5 + val * max_up).max(3.5);
+        let down_h = (2.0 + val * max_down).max(2.0);
+
+        let base_col = left_col.lerp(right_col, t);
+        let peak_col = base_col.lerp(Color::WHITE, (val * 0.45).clamp(0.0, 0.45));
+        let alpha = (0.38 + val * 0.62) * op;
+
+        let up_rect = Rect::from_min_size(vec2(x, axis_y - up_h), vec2(bar_w, up_h));
+        let down_rect = Rect::from_min_size(vec2(x, axis_y + 1.0), vec2(bar_w, down_h));
+
+        if val > 0.28 {
+            p.shadow(
+                up_rect,
+                Corner::Capsule,
+                10.0,
+                base_col.alpha((val - 0.22) * 0.32 * op),
+            );
+        }
+
+        p.fill(up_rect, Corner::Capsule, peak_col.alpha(alpha));
+        p.fill(
+            down_rect,
+            Corner::Capsule,
+            base_col.alpha((0.12 + val * 0.24) * op),
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -400,27 +662,44 @@ fn paint_compact_header(
     ui: &mut Ui,
     bounds: Rect,
     track: &Track,
+    active_palette: Option<[Color; 3]>,
+    spectrum: &[f32; SPECTRUM_BANDS],
     is_liked: bool,
-    offset_secs: f64,
     pal: &SoundCloudPalette,
     assets: &mut Assets,
     images: &mut ImageCache,
     actions: &mut Vec<AppAction>,
 ) {
+    let glow_a = active_palette.map(|p| p[0]).unwrap_or(SC_ORANGE);
+    let glow_b = active_palette.map(|p| p[1]).unwrap_or(SC_ORANGE_HOVER);
+
     ui.in_rect("lyrics_compact_hdr", bounds, |ui| {
-        let row_r = ui.allocate(vec2(bounds.width(), 96.0));
+        ui.spacing = 8.0;
+        let row_r = ui.allocate(vec2(bounds.width(), 92.0));
         ui.row_in_rect("lyrics_compact_row", row_r, |ui| {
             ui.spacing = 14.0;
             let art_url = track.artwork_200();
-            paint_artwork(ui, images, art_url.as_deref(), Vec2::splat(88.0), 12.0, pal);
-            let tw = (bounds.width() - 220.0).max(120.0);
+            paint_artwork(ui, images, art_url.as_deref(), Vec2::splat(82.0), 12.0, pal);
+            let tw = (bounds.width() - 160.0).max(120.0);
             ui.vertical(tw, |ui| {
                 ui.spacing = 4.0;
-                static_text(ui, &track.title, style_heading().truncate(tw), Color::WHITE);
+                if clickable_text(
+                    ui,
+                    &track.title,
+                    TextStyle::new(17.0).weight(Weight::Bold).wrap(tw),
+                    Color::WHITE,
+                    Some(SC_ORANGE_HOVER),
+                    false,
+                )
+                .clicked
+                {
+                    actions.push(AppAction::CloseLyricsMode);
+                    actions.push(AppAction::OpenTrack(track.clone()));
+                }
                 static_text(
                     ui,
                     track.artist_name(),
-                    style_body().truncate(tw),
+                    TextStyle::new(14.0).weight(Weight::Medium).wrap(tw),
                     rgba8(204, 204, 218, 220),
                 );
             });
@@ -448,231 +727,26 @@ fn paint_compact_header(
             {
                 actions.push(AppAction::ToggleLikeTrack(track.clone()));
             }
-            let _ = offset_secs;
         });
+
+        let wave_r = ui.allocate(vec2(bounds.width(), 44.0));
+        paint_spectrum_wave(ui, wave_r, spectrum, glow_a, glow_b);
     });
 }
 
-fn paint_sync_offset_pill(
-    ui: &mut Ui,
-    offset_secs: f64,
-    _i18n: I18n,
-    actions: &mut Vec<AppAction>,
-) {
-    let pill_w = 112.0;
-    let pill_h = 28.0;
-    let pill_r = ui.allocate(vec2(pill_w, pill_h));
-    {
-        let mut p = ui.painter();
-        p.fill(pill_r, Corner::Capsule, rgba8(255, 255, 255, 16));
-        p.stroke(pill_r, Corner::Capsule, 1.0, rgba8(255, 255, 255, 26));
-    }
-    let minus_r = Rect::from_min_size(pill_r.min, vec2(30.0, pill_h));
-    let mid_r = Rect::from_min_size(vec2(pill_r.min.x + 30.0, pill_r.min.y), vec2(52.0, pill_h));
-    let plus_r = Rect::from_min_size(vec2(pill_r.min.x + 82.0, pill_r.min.y), vec2(30.0, pill_h));
-
-    let m_resp = ui.interact(ui.make_id("lyr_off_minus"), minus_r, Sense::Click);
-    let c_resp = ui.interact(ui.make_id("lyr_off_reset"), mid_r, Sense::Click);
-    let p_resp = ui.interact(ui.make_id("lyr_off_plus"), plus_r, Sense::Click);
-    if m_resp.hovered || c_resp.hovered || p_resp.hovered {
-        ui.ctx.set_cursor_pointer();
-    }
-
-    let lbl = if offset_secs.abs() < 0.05 {
-        "0.0s".to_string()
-    } else {
-        format!("{:+.1}s", offset_secs)
-    };
-    let ml = ui.layout_text("−", &style_small_bold());
-    let cl = ui.layout_text(&lbl, &style_small_bold());
-    let pl = ui.layout_text("+", &style_small_bold());
-    {
-        let mut p = ui.painter();
-        p.text_centered(
-            minus_r,
-            &ml,
-            if m_resp.hovered {
-                SC_ORANGE
-            } else {
-                rgba8(220, 220, 232, 220)
-            },
-            1.0,
-        );
-        p.text_centered(
-            mid_r,
-            &cl,
-            if offset_secs.abs() >= 0.05 {
-                SC_ORANGE
-            } else {
-                rgba8(186, 186, 202, 210)
-            },
-            1.0,
-        );
-        p.text_centered(
-            plus_r,
-            &pl,
-            if p_resp.hovered {
-                SC_ORANGE
-            } else {
-                rgba8(220, 220, 232, 220)
-            },
-            1.0,
-        );
-    }
-
-    if m_resp.clicked {
-        actions.push(AppAction::AdjustLyricsOffset(-0.5));
-    }
-    if p_resp.clicked {
-        actions.push(AppAction::AdjustLyricsOffset(0.5));
-    }
-    if c_resp.clicked && offset_secs.abs() >= 0.05 {
-        actions.push(AppAction::AdjustLyricsOffset(-offset_secs));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_right_lyrics_column(
+fn paint_lyrics_panel(
     ui: &mut Ui,
     bounds: Rect,
-    lyrics_state: Option<&LyricsLoadState>,
-    effective_pos_secs: f64,
-    offset_secs: f64,
-    _is_playing: bool,
+    lyrics: &TrackLyrics,
+    position_secs: f64,
     view_state: &mut LyricsViewState,
-    pal: &SoundCloudPalette,
     i18n: I18n,
-    assets: &mut Assets,
     actions: &mut Vec<AppAction>,
 ) {
-    match lyrics_state {
-        None | Some(LyricsLoadState::Loading) => {
-            let center_box = Rect::from_center_size(bounds.center(), vec2(260.0, 80.0));
-            ui.in_rect("lyrics_loading", center_box, |ui| {
-                ui.spacing = 12.0;
-                ui.horizontal_centered(|ui| {
-                    ui.add(Spinner::new().size(28.0));
-                });
-                ui.horizontal_centered(|ui| {
-                    static_text(
-                        ui,
-                        i18n.t("Поиск текста песни...", "Finding synced lyrics..."),
-                        style_body(),
-                        rgba8(204, 204, 218, 210),
-                    );
-                });
-            });
-        }
-        Some(LyricsLoadState::NotFound) => {
-            let center_box = Rect::from_center_size(bounds.center(), vec2(360.0, 120.0));
-            ui.in_rect("lyrics_not_found", center_box, |ui| {
-                ui.spacing = 12.0;
-                ui.horizontal_centered(|ui| {
-                    static_text(
-                        ui,
-                        i18n.t(
-                            "Текст для этого трека не найден",
-                            "Lyrics not available for this track",
-                        ),
-                        style_heading(),
-                        rgba8(224, 224, 236, 220),
-                    );
-                });
-                ui.horizontal_centered(|ui| {
-                    if action_button(
-                        ui,
-                        assets,
-                        i18n.t("Попробовать снова", "Try again"),
-                        Some(AppIcon::RefreshCw),
-                        false,
-                        false,
-                        true,
-                        pal,
-                    )
-                    .clicked
-                    {
-                        actions.push(AppAction::RetryLyrics);
-                    }
-                });
-            });
-        }
-        Some(LyricsLoadState::Error(err)) => {
-            let center_box = Rect::from_center_size(bounds.center(), vec2(400.0, 140.0));
-            ui.in_rect("lyrics_error", center_box, |ui| {
-                ui.spacing = 10.0;
-                ui.horizontal_centered(|ui| {
-                    static_text(
-                        ui,
-                        i18n.t("Не удалось загрузить текст", "Failed to load lyrics"),
-                        style_heading(),
-                        Color::WHITE,
-                    );
-                });
-                ui.horizontal_centered(|ui| {
-                    static_text(
-                        ui,
-                        err,
-                        style_small().wrap(360.0),
-                        rgba8(200, 200, 214, 190),
-                    );
-                });
-                ui.horizontal_centered(|ui| {
-                    if action_button(
-                        ui,
-                        assets,
-                        i18n.t("Повторить", "Retry"),
-                        Some(AppIcon::RefreshCw),
-                        true,
-                        false,
-                        true,
-                        pal,
-                    )
-                    .clicked
-                    {
-                        actions.push(AppAction::RetryLyrics);
-                    }
-                });
-            });
-        }
-        Some(LyricsLoadState::Ready(lyrics)) => {
-            if lyrics.has_synced() {
-                paint_synced_lyrics_stream(
-                    ui,
-                    bounds,
-                    lyrics,
-                    effective_pos_secs,
-                    offset_secs,
-                    view_state,
-                    actions,
-                );
-            } else if lyrics.instrumental {
-                let center_box = Rect::from_center_size(bounds.center(), vec2(320.0, 72.0));
-                ui.in_rect("lyrics_instrumental", center_box, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        static_text(
-                            ui,
-                            i18n.t("Инструментальный трек", "Instrumental track"),
-                            style_display(),
-                            rgba8(220, 220, 232, 210),
-                        );
-                    });
-                });
-            } else if lyrics.has_plain() {
-                paint_plain_lyrics_stream(ui, bounds, lyrics, i18n);
-            } else {
-                let center_box = Rect::from_center_size(bounds.center(), vec2(340.0, 72.0));
-                ui.in_rect("lyrics_empty_ready", center_box, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        static_text(
-                            ui,
-                            i18n.t("Текст не найден", "No lyrics found"),
-                            style_heading(),
-                            rgba8(210, 210, 224, 210),
-                        );
-                    });
-                });
-            }
-        }
+    if lyrics.has_synced() {
+        paint_synced_lyrics_stream(ui, bounds, lyrics, position_secs, view_state, actions);
+    } else if lyrics.has_plain() {
+        paint_plain_lyrics_stream(ui, bounds, lyrics, i18n);
     }
 }
 
@@ -727,15 +801,15 @@ fn paint_synced_lyrics_stream(
     ui: &mut Ui,
     bounds: Rect,
     lyrics: &TrackLyrics,
-    effective_pos_secs: f64,
-    offset_secs: f64,
+    position_secs: f64,
     view_state: &mut LyricsViewState,
     actions: &mut Vec<AppAction>,
 ) {
+    // Auto-aligned playback time (tiny +0.06s natural vocal lead compensating WASAPI output latency)
+    let aligned_pos = position_secs + 0.06;
     let max_text_w = (bounds.width() - 36.0).max(220.0);
-    let active_idx = lyrics.active_line_index(effective_pos_secs);
+    let active_idx = lyrics.active_line_index(aligned_pos);
 
-    // Measure every line's vertical position & height
     let active_style = style_lyric_active();
     let inactive_style = style_lyric_inactive();
     let pad_top = bounds.height() * 0.34;
@@ -768,7 +842,7 @@ fn paint_synced_lyrics_stream(
     let total_content_h = cursor_y + pad_bottom;
     let max_scroll = (total_content_h - bounds.height()).max(0.0);
 
-    // Handle mouse wheel manual browsing (pauses auto-follow for 4 seconds)
+    // Mouse wheel browsing temporarily pauses auto-follow for 4 seconds
     let pointer_in_bounds = ui
         .ctx
         .input
@@ -782,7 +856,7 @@ fn paint_synced_lyrics_stream(
         view_state.manual_scroll_until = ui.ctx.time + 4.0;
     }
 
-    // Smoothly spring-center the active line at ~36% from the top of the lyrics viewport
+    // Smoothly spring-center active line at ~36% from the top of the lyrics viewport
     let auto_follow = ui.ctx.time >= view_state.manual_scroll_until;
     if auto_follow {
         let target_scroll = if let Some(idx) = active_idx {
@@ -802,7 +876,6 @@ fn paint_synced_lyrics_stream(
     }
     view_state.last_active_line = active_idx;
 
-    // Render visible lines clipped strictly to `bounds` with smooth top/bottom atmospheric edge fade
     let clip_rect = bounds;
     let fade_h = 74.0_f32.min(bounds.height() * 0.22);
 
@@ -827,8 +900,7 @@ fn paint_synced_lyrics_stream(
             ui.ctx.set_cursor_pointer();
         }
         if resp.clicked {
-            let seek_target = (line.time_secs - offset_secs).max(0.0);
-            actions.push(AppAction::Seek(seek_target));
+            actions.push(AppAction::Seek(line.time_secs.max(0.0)));
             view_state.manual_scroll_until = 0.0;
         }
 
@@ -840,7 +912,6 @@ fn paint_synced_lyrics_stream(
             .ctx
             .animate_bool(Id::new(("lyric_line_hov", i)), resp.hovered, Tuning::SNAP);
 
-        // Edge vertical fade near top & bottom of the viewport
         let line_center_y = screen_y + m.height * 0.5;
         let top_fade = ((line_center_y - bounds.min.y) / fade_h).clamp(0.0, 1.0);
         let bot_fade = ((bounds.max.y - line_center_y) / fade_h).clamp(0.0, 1.0);
@@ -877,11 +948,12 @@ fn paint_synced_lyrics_stream(
                 bounds.min.x + 14.0,
                 screen_y,
                 &active_style,
-                effective_pos_secs,
+                aligned_pos,
                 edge_fade * ui.opacity,
             );
         } else {
-            let col = Color::WHITE.alpha(((base_alpha + hov_t * 0.38).min(0.92)) * edge_fade * ui.opacity);
+            let col = Color::WHITE
+                .alpha(((base_alpha + hov_t * 0.38).min(0.92)) * edge_fade * ui.opacity);
             let mut row_y = screen_y;
             for row in &m.rows {
                 for &(w_idx, x_off, _) in &row.words {
@@ -896,8 +968,7 @@ fn paint_synced_lyrics_stream(
     }
 }
 
-/// Paints the currently playing lyric line with smooth word-by-word AND letter-by-letter
-/// real-time highlight progression and a subtle warm glow on the active word.
+/// Paints the active lyric line with smooth word-by-word AND letter-by-letter real-time highlight.
 #[allow(clippy::too_many_arguments)]
 fn paint_active_line_word_by_word(
     ui: &mut Ui,
@@ -916,7 +987,6 @@ fn paint_active_line_word_by_word(
             let word = &line.words[w_idx];
             let prog = word.progress_at(pos_secs);
             let wx = origin_x + x_off;
-            // Subtle floating lift on the currently sung word (~1.5px peak)
             let lift = if prog > 0.0 && prog < 1.0 {
                 (prog * std::f32::consts::PI).sin() * 1.6
             } else {
@@ -940,7 +1010,6 @@ fn paint_active_line_word_by_word(
                     Color::WHITE.alpha(0.36 * alpha_mul),
                 );
             } else {
-                // Soft warm glow behind the actively singing word
                 let glow_r = Rect::from_min_size(
                     vec2(wx - 4.0, row_y - lift + 2.0),
                     vec2(word_w + 8.0, style.size * 1.05),
@@ -955,7 +1024,6 @@ fn paint_active_line_word_by_word(
                     );
                 }
 
-                // Letter-by-letter smooth opacity & warm highlight sweep across the word's characters!
                 let chars: Vec<char> = word.text.chars().collect();
                 let n = chars.len().max(1) as f32;
                 let mut cx = wx;
@@ -964,7 +1032,6 @@ fn paint_active_line_word_by_word(
                     let s = ch.encode_utf8(&mut buf);
                     let char_layout = ui.ctx.text.layout(s, style);
                     let char_t = ((prog * n - ci as f32) / 0.85).clamp(0.0, 1.0);
-                    // Smoothstep ease per character
                     let eased = char_t * char_t * (3.0 - 2.0 * char_t);
                     let base_col = Color::WHITE.alpha(0.36 * alpha_mul);
                     let lit_col = rgba8(255, 246, 238, 255).alpha(alpha_mul);
@@ -1007,9 +1074,7 @@ fn paint_plain_lyrics_stream(ui: &mut Ui, bounds: Rect, lyrics: &TrackLyrics, i1
                         static_text(
                             ui,
                             line,
-                            TextStyle::new(21.0)
-                                .weight(Weight::Medium)
-                                .wrap(w),
+                            TextStyle::new(21.0).weight(Weight::Medium).wrap(w),
                             rgba8(236, 236, 246, 232),
                         );
                     }

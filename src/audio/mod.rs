@@ -9,7 +9,7 @@ use crate::audio::decoder::{
     decode_audio_bytes, decode_media_source_continuous, decrypt_hls_segment,
     prepare_hls_segment_for_stream, resample_stereo, trim_leading_priming_silence,
 };
-use crate::audio::output::{AudioOutput, AudioSharedBuffer};
+use crate::audio::output::{AudioOutput, AudioSharedBuffer, SPECTRUM_BANDS};
 use crate::config::AudioQuality;
 use crate::models::{StreamQualityBadge, Track};
 use anyhow::{Result, anyhow};
@@ -136,6 +136,10 @@ impl AudioEngine {
 
     pub fn set_equalizer(&self, enabled: bool, bands_db: [f32; crate::config::EQ_BAND_COUNT]) {
         self.shared.set_equalizer(enabled, bands_db);
+    }
+
+    pub fn spectrum_bands(&self) -> [f32; SPECTRUM_BANDS] {
+        self.shared.spectrum_bands()
     }
 
     pub fn toggle_play_pause(&self) -> bool {

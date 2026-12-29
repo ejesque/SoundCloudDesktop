@@ -80,8 +80,6 @@ pub enum AppAction {
     ToggleQueueDrawer,
     ToggleLyricsMode,
     CloseLyricsMode,
-    RetryLyrics,
-    AdjustLyricsOffset(f64),
     AddToQueue(Track),
     PlayQueueIndex(usize),
     RemoveQueueIndex(usize),
