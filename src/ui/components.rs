@@ -415,27 +415,10 @@ pub fn show_glass_tab_bar(
     let thumb = thumb_rect(ui.ctx, vec2(ox + d.pos.value, track_rect.center().y), &f);
     let lift = f.lift.clamp(0.0, 1.0);
 
-    // Track capsule background
+    // Pure Liquid Glass track: when already sitting on a Liquid Glass bar (e.g. Navbar),
+    // draw ZERO extra dark rounded box behind the tabs; on page content, use pure Liquid Glass.
     let on_glass = ui.surface.is_glass();
-    if on_glass {
-        let well_bg = if pal.is_dark {
-            rgba8(4, 4, 7, 168)
-        } else {
-            rgba8(20, 20, 26, 20)
-        };
-        let mut p = ui.painter();
-        p.fill(track_rect, Corner::Capsule, well_bg);
-        p.stroke(
-            track_rect,
-            Corner::Capsule,
-            1.0,
-            if pal.is_dark {
-                rgba8(255, 255, 255, 14)
-            } else {
-                rgba8(0, 0, 0, 14)
-            },
-        );
-    } else {
+    if !on_glass {
         let mut g = Glass::new(track_rect, Corner::Capsule, ui.ctx.theme.regular);
         ui.ctx.prepare_glass(bar_id.with("well"), &mut g, false);
         ui.painter().glass(&g);
@@ -497,52 +480,35 @@ pub fn show_glass_tab_bar(
         p.text_centered(text_r, layout, fg, scale);
     };
 
-    // Subtle hover highlight on inactive tabs when not dragging
-    if let Some(hi) = hover_tab_idx {
-        let mut p = ui.painter();
-        p.fill(
-            tab_rects[hi],
-            Corner::Capsule,
-            if pal.is_dark {
-                Color::white(0.05)
-            } else {
-                Color::black(0.045)
-            },
-        );
-    }
-
     if pill_vis > 0.01 {
-        let knob = if pal.is_dark {
-            rgba8(28, 28, 36, 178)
-        } else {
-            rgba8(255, 255, 255, 210)
-        };
-        let mut glass = thumb_glass(ui.ctx, thumb, &f, knob, 1.0);
+        let mut glass = thumb_glass(ui.ctx, thumb, &f, Color::TRANSPARENT, 1.0);
+        // Pure transparent Liquid Glass lens (NO opaque dark rounded rectangle underneath!)
         glass.material.tint = None;
-        glass.material.blur = 0.0;
-        glass.material.refraction *= 0.85;
-        glass.material.depth *= 0.72;
+        glass.material.blur = lerp(4.0, 0.0, lift);
+        glass.material.refraction = lerp(12.0, glass.material.refraction * 0.90, lift);
+        glass.material.depth = lerp(10.0, glass.material.depth * 0.78, lift);
+        glass.material.outer_refraction = lerp(2.0, glass.material.outer_refraction, lift);
+        glass.material.outer_depth = lerp(3.0, glass.material.outer_depth, lift);
         glass.material.dispersion = 0.012 * lift;
         let dark = if pal.is_dark { 1.0 } else { 0.0 };
-        glass.material.rim = lerp(0.62, 0.28, dark);
-        glass.material.rim_base = lerp(0.20, 0.09, dark);
-        glass.material.rim_width = 0.70;
+        glass.material.rim = lerp(0.62, 0.30, dark);
+        glass.material.rim_base = lerp(0.22, 0.11, dark);
+        glass.material.rim_width = 0.72;
         glass.material.edge_sides = 0.0;
-        glass.material.dark_edge *= 0.14;
-        glass.material.inner_glow = lerp(0.14, 0.06, dark);
-        glass.material.inner_shadow = 0.07 * lift;
-        glass.material.shadow *= lerp(0.16, 0.46, lift);
-        glass.material.shadow_radius *= 1.0 + 0.75 * lift;
-        glass.material.shadow_y *= 1.0 + 0.22 * lift;
-        glass.material.shadow_tint = 0.22 * lift;
+        glass.material.dark_edge = lerp(0.18, 0.10, lift);
+        glass.material.inner_glow = lerp(0.14, 0.08, dark);
+        glass.material.inner_shadow = 0.06 * lift;
+        glass.material.shadow = lerp(0.14, 0.42, lift);
+        glass.material.shadow_radius = lerp(10.0, 18.0, lift);
+        glass.material.shadow_y = lerp(2.5, 5.5, lift);
+        glass.material.shadow_tint = 0.18 * lift;
         glass.material.shadow_hollow = 0.0;
-        glass.material.saturation = 1.04;
+        glass.material.saturation = 1.08;
         glass.material.light_range.0 = 0.0;
         glass.material.dark_range.0 = 0.0;
         glass = glass.presence(pill_vis.clamp(0.0, 1.0));
 
         let grow = 1.0 + 0.09 * lift;
-        let clear = lerp(0.55 * (1.0 - dark), 0.18, lift);
 
         let mut p = ui.painter();
         // Outside-lens tabs (quiet)
@@ -552,13 +518,7 @@ pub fn show_glass_tab_bar(
                 draw_tab(p, i, false, 1.0);
             }
         });
-        // Resting platter fades out smoothly when the lens lifts during cursor drag
-        p.fill(
-            thumb,
-            Corner::Capsule,
-            knob.fade(lerp(1.0, clear, lift) * pill_vis),
-        );
-        // Inside-lens tabs (bold + orange active icon + magnified through the liquid lens!)
+        // Inside-lens tabs (bold + orange active icon + magnified through pure Liquid Glass!)
         let inside = p.add_mask(thumb, Corner::Capsule, false, Feather::default());
         p.with_mask(inside, |p| {
             for i in 0..n {

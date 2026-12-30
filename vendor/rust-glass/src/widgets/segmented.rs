@@ -181,49 +181,48 @@ impl Widget for Segmented<'_> {
 
         let thumb = thumb_rect(ui.ctx, vec2(ox + d.pos.value, rect.center().y), &f);
         let lift = f.lift.clamp(0.0, 1.0);
-        let (track_c, own) = ui.surface.segment_colors();
-        let track_c = self.track.unwrap_or(track_c);
-        let knob = self.knob.unwrap_or(own);
         let text_c = Color::BLACK.lerp(Color::WHITE, ui.surface.darkness());
         let quiet_c = ui.surface.secondary_color().fade(0.78);
-        // The face is painted as a separate platter below the labels, so the
-        // labels stay sharp on top of it and both bend in the lens.
-        let mut glass = thumb_glass(ui.ctx, thumb, &f, knob, k);
+        // Pure Liquid Glass lens without any dark opaque fill platter underneath!
+        let mut glass = thumb_glass(ui.ctx, thumb, &f, Color::TRANSPARENT, k);
         glass.material.tint = None;
-        glass.material.blur = 0.0;
-        glass.material.refraction *= 0.83;
-        glass.material.depth *= 0.70;
+        glass.material.blur = lerp(4.0, 0.0, lift);
+        glass.material.refraction = lerp(12.0, glass.material.refraction * 0.88, lift);
+        glass.material.depth = lerp(10.0, glass.material.depth * 0.74, lift);
+        glass.material.outer_refraction = lerp(2.0, glass.material.outer_refraction, lift);
+        glass.material.outer_depth = lerp(3.0, glass.material.outer_depth, lift);
         glass.material.dispersion = 0.01 * lift;
         let dark_rim = ui.surface.darkness();
-        glass.material.rim = lerp(0.75, 0.34, dark_rim);
-        glass.material.rim_base = lerp(0.24, 0.10, dark_rim);
+        glass.material.rim = lerp(0.70, 0.32, dark_rim);
+        glass.material.rim_base = lerp(0.24, 0.11, dark_rim);
         glass.material.edge_sides = 0.0;
-        glass.material.dark_edge *= 0.115;
-        glass.material.inner_glow *= lerp(2.2, 1.0, dark_rim);
-        glass.material.inner_shadow = 0.09 * lift;
-        glass.material.shadow *= lerp(0.17, 0.54, lift);
-        glass.material.shadow_radius *= 1.0 + 0.84 * lift;
-        glass.material.shadow_y *= 1.0 + 0.23 * lift;
-        glass.material.shadow_tint = 0.285 * lift;
+        glass.material.dark_edge = lerp(0.16, 0.10, lift);
+        glass.material.inner_glow = lerp(0.15, 0.08, dark_rim);
+        glass.material.inner_shadow = 0.08 * lift;
+        glass.material.shadow = lerp(0.14, 0.48, lift);
+        glass.material.shadow_radius = lerp(10.0, 18.0, lift);
+        glass.material.shadow_y = lerp(2.5, 5.5, lift);
+        glass.material.shadow_tint = 0.22 * lift;
         glass.material.shadow_hollow = 0.0;
-        glass.material.saturation = 1.0;
+        glass.material.saturation = 1.06;
         glass.material.light_range.0 = 0.0;
         glass.material.dark_range.0 = 0.0;
-        let grow = 1.0 + 0.15 * lift;
-        // How much of the platter stays under the lifted lens. In the dark
-        // appearance iOS 27 leaves none: the lens is as dark as the track.
-        let dark = if self.knob.is_some() { 0.0 } else { ui.surface.darkness() };
-        let clear = lerp(0.68 * (1.0 - dark), 0.92, ui.ctx.theme.tint_amount());
+        let grow = 1.0 + 0.14 * lift;
+
+        // Pure Liquid Glass track when sitting on content (zero dark opaque box on glass!)
+        if !ui.surface.is_glass() {
+            let mut track_glass = crate::material::Glass::new(rect, Corner::Capsule, ui.ctx.theme.regular);
+            ui.ctx.prepare_glass(r.id.with("seg_track"), &mut track_glass, false);
+            ui.painter().glass(&track_glass);
+        }
 
         let mut p = ui.painter();
-        p.fill(rect, Corner::Capsule, track_c);
         let outside = p.add_mask(thumb, Corner::Capsule, true, Feather::default());
         p.with_mask(outside, |p| {
             for (i, c) in cells.iter().enumerate() {
                 p.text_centered(*c, &texts[i].0, quiet_c, 1.0);
             }
         });
-        p.fill(thumb, Corner::Capsule, knob.fade(lerp(1.0, clear, lift)));
         let inside = p.add_mask(thumb, Corner::Capsule, false, Feather::default());
         p.with_mask(inside, |p| {
             for (i, c) in cells.iter().enumerate() {

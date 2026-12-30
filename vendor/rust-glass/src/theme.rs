@@ -243,6 +243,7 @@ impl Surface {
     /// thumb is white in the light appearance. In the dark one it is a clear
     /// layer that shows what is behind it: iOS 27 Safari draws a track of 42
     /// and a thumb of 66 on a page of 26.
+    #[allow(dead_code)]
     pub(crate) fn segment_colors(&self) -> (Color, Color) {
         let dark = self.darkness();
         let track = Color::black(0.085).lerp(Color::white(DARK_TRACK), dark);
