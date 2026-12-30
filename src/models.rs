@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub struct User {
     pub id: u64,
     pub urn: Option<String>,
+    pub analytics_id: Option<String>,
     pub username: String,
     pub full_name: Option<String>,
     pub first_name: Option<String>,

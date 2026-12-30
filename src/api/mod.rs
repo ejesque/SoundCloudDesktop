@@ -19,7 +19,7 @@ const EVENTGATEWAY_FALLBACK_URL: &str = "https://no9pldds1lmn3.soundcloud.com/me
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
-fn generate_anonymous_id() -> String {
+pub fn generate_anonymous_id() -> String {
     let mut rng = rand::rng();
     format!(
         "{}-{}-{}-{}",
@@ -30,7 +30,7 @@ fn generate_anonymous_id() -> String {
     )
 }
 
-fn generate_session_id() -> String {
+pub fn generate_uuid_v4() -> String {
     let mut b = [0u8; 16];
     rand::rng().fill(&mut b);
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -48,7 +48,8 @@ pub struct SoundCloudClient {
     client_id: Arc<RwLock<String>>,
     oauth_token: Arc<RwLock<String>>,
     app_version: Arc<RwLock<String>>,
-    anonymous_id: Arc<String>,
+    anonymous_id: Arc<RwLock<String>>,
+    analytics_id: Arc<RwLock<Option<String>>>,
     session_id: Arc<String>,
 }
 
@@ -65,8 +66,9 @@ impl SoundCloudClient {
             client_id: Arc::new(RwLock::new(initial_client_id)),
             oauth_token: Arc::new(RwLock::new(oauth_token)),
             app_version: Arc::new(RwLock::new(DEFAULT_APP_VERSION.to_string())),
-            anonymous_id: Arc::new(generate_anonymous_id()),
-            session_id: Arc::new(generate_session_id()),
+            anonymous_id: Arc::new(RwLock::new(generate_anonymous_id())),
+            analytics_id: Arc::new(RwLock::new(None)),
+            session_id: Arc::new(generate_uuid_v4()),
         })
     }
 
@@ -152,8 +154,26 @@ impl SoundCloudClient {
         self.app_version.read().clone()
     }
 
-    pub fn anonymous_id(&self) -> &str {
-        self.anonymous_id.as_str()
+    pub fn set_anonymous_id(&self, id: String) {
+        let clean = id.trim();
+        if !clean.is_empty() {
+            *self.anonymous_id.write() = clean.to_string();
+        }
+    }
+
+    pub fn anonymous_id(&self) -> String {
+        self.anonymous_id.read().clone()
+    }
+
+    pub fn set_analytics_id(&self, id: Option<String>) {
+        let clean = id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        *self.analytics_id.write() = clean;
+    }
+
+    pub fn analytics_id(&self) -> Option<String> {
+        self.analytics_id.read().clone()
     }
 
     pub fn session_id(&self) -> &str {

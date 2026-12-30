@@ -58,7 +58,9 @@ impl SearchDurationFilter {
 
 impl SoundCloudClient {
     pub async fn get_me(&self) -> Result<User> {
-        self.api_get_json("/me", &[]).await
+        let user: User = self.api_get_json("/me", &[]).await?;
+        self.set_analytics_id(user.analytics_id.clone());
+        Ok(user)
     }
 
     /// Official SoundCloud Home feed (`mixed-selections`: "More of what you like", "Made for you",
@@ -670,16 +672,18 @@ impl SoundCloudClient {
         }
     }
 
-    /// Dispatches official SoundCloud EventGateway audio playback telemetry (`play`, `pause`, `finish`)
-    /// to `POST https://api-v2.soundcloud.com/me` using the exact `soundcloud.com` EventGateway v1.27.47
-    /// envelope so official play counters & stream analytics register desktop listens.
+    /// Dispatches official SoundCloud EventGateway audio playback telemetry (`play`, `checkpoint`,
+    /// `pause`) to `POST https://api-v2.soundcloud.com/me` using the exact `soundcloud.com`
+    /// EventGateway v1.27.47 schema (including `analytics_id`, `queue_id`, `queue_source_id`,
+    /// `page_name`, `page_urn`, `source`, `in_playlist`, `playlist_position`, `track_authorization`)
+    /// so play counts, listening duration, and "More of what you like" recommendations update.
     pub async fn report_playback_event(
         &self,
         track: &Track,
         user_id: Option<u64>,
         action: &str,
         playhead_ms: u64,
-        context_urn: Option<&str>,
+        event_ctx: &AudioEventContext,
         trigger: &str,
     ) -> Result<()> {
         if track.id == 0 {
@@ -690,14 +694,17 @@ impl SoundCloudClient {
         let sent_at = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let app_ver = self.app_version();
         let auth_token = self.oauth_token();
+        let anon_id = self.anonymous_id();
+        let analytics_id = self.analytics_id();
         let envelope = build_audio_event_payload(
             track,
             user_id,
             action,
             playhead_ms,
-            context_urn,
+            event_ctx,
             trigger,
-            self.anonymous_id(),
+            &anon_id,
+            analytics_id.as_deref(),
             self.session_id(),
             &app_ver,
             now_ms,
@@ -706,9 +713,11 @@ impl SoundCloudClient {
         );
         let status = self.post_eventgateway_json(&envelope).await?;
         tracing::info!(
-            "SoundCloud EventGateway audio({}) accepted for track {} (HTTP {})",
+            "SoundCloud EventGateway audio({}) accepted for track {} at {}ms (analytics_id={}, HTTP {})",
             action,
             track.id,
+            playhead_ms,
+            analytics_id.is_some(),
             status
         );
         Ok(())
@@ -815,11 +824,21 @@ impl SoundCloudClient {
         track_id: u64,
         reposted: bool,
     ) -> Result<()> {
-        let path = format!("/users/{}/track_reposts/{}", user_id, track_id);
-        if reposted {
-            self.api_put_empty(&path).await
+        // Official soundcloud.com uses `PUT/DELETE /me/track_reposts/:id` (`soundRepostsCreate`/`Delete`)
+        let primary = format!("/me/track_reposts/{}", track_id);
+        let res = if reposted {
+            self.api_put_empty(&primary).await
         } else {
-            self.api_delete(&path).await
+            self.api_delete(&primary).await
+        };
+        if res.is_ok() {
+            return Ok(());
+        }
+        let fallback = format!("/users/{}/track_reposts/{}", user_id, track_id);
+        if reposted {
+            self.api_put_empty(&fallback).await
+        } else {
+            self.api_delete(&fallback).await
         }
     }
 
@@ -936,9 +955,23 @@ pub(crate) fn build_play_history_payload(
     }
 }
 
+/// Context metadata attached to every official SoundCloud EventGateway `audio` event.
+#[derive(Debug, Clone, Default)]
+pub struct AudioEventContext {
+    pub context_urn: Option<String>,
+    pub playlist_position: Option<usize>,
+    pub queue_id: Option<String>,
+    pub queue_source_id: Option<String>,
+    pub page_name: Option<String>,
+    pub page_urn: Option<String>,
+    pub source: Option<String>,
+}
+
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct AudioTelemetryPayload {
     pub anonymous_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analytics_id: Option<String>,
     pub session_id: String,
     pub client_id: u64,
     pub ts: u64,
@@ -956,6 +989,18 @@ pub(crate) struct AudioTelemetryPayload {
     pub playhead_position: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub in_playlist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playlist_position: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_source_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_urn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub protocol: &'static str,
     pub player_type: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -993,9 +1038,10 @@ pub(crate) fn build_audio_event_payload(
     user_id: Option<u64>,
     action: &str,
     playhead_ms: u64,
-    context_urn: Option<&str>,
+    event_ctx: &AudioEventContext,
     trigger: &str,
     anonymous_id: &str,
+    analytics_id: Option<&str>,
     session_id: &str,
     app_version: &str,
     ts_ms: u64,
@@ -1029,10 +1075,19 @@ pub(crate) fn build_audio_event_payload(
         })
         .unwrap_or(("hls", "MaestroHLSMSE", None));
 
-    let in_playlist = context_urn
+    let in_playlist = event_ctx
+        .context_urn
+        .as_deref()
         .map(str::trim)
-        .filter(|s| s.starts_with("soundcloud:playlists:"))
+        .filter(|s| {
+            s.starts_with("soundcloud:playlists:") || s.starts_with("soundcloud:system-playlists:")
+        })
         .map(str::to_string);
+    let playlist_position = if in_playlist.is_some() {
+        event_ctx.playlist_position
+    } else {
+        None
+    };
     let track_owner = track
         .user
         .as_ref()
@@ -1065,6 +1120,10 @@ pub(crate) fn build_audio_event_payload(
             version: "v1.27.47",
             payload: AudioTelemetryPayload {
                 anonymous_id: anonymous_id.to_string(),
+                analytics_id: analytics_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 session_id: session_id.to_string(),
                 client_id: super::SC_WEB_CLIENT_APPLICATION_ID,
                 ts: ts_ms,
@@ -1078,6 +1137,12 @@ pub(crate) fn build_audio_event_payload(
                 track_authorization,
                 playhead_position: playhead_ms,
                 in_playlist,
+                playlist_position,
+                queue_id: event_ctx.queue_id.clone(),
+                queue_source_id: event_ctx.queue_source_id.clone(),
+                page_name: event_ctx.page_name.clone(),
+                page_urn: event_ctx.page_urn.clone(),
+                source: event_ctx.source.clone(),
                 protocol,
                 player_type,
                 preset,
@@ -1306,14 +1371,24 @@ mod tests {
         assert!(ph_no_ctx_json.get("context_urn").is_none());
         assert!(ph_no_ctx_json.get("played_at").is_none());
 
+        let ev_ctx = AudioEventContext {
+            context_urn: Some("soundcloud:system-playlists:personalized-tracks::4242".to_string()),
+            playlist_position: Some(3),
+            queue_id: Some("q-1111".to_string()),
+            queue_source_id: Some("qs-2222".to_string()),
+            page_name: Some("home".to_string()),
+            page_urn: Some("soundcloud:system-playlists:personalized-tracks::4242".to_string()),
+            source: Some("more-of-what-you-like".to_string()),
+        };
         let ev = build_audio_event_payload(
             &track,
             Some(4242),
             "play",
             0,
-            Some("soundcloud:playlists:555"),
+            &ev_ctx,
             "manual",
             "111111-222222-333333-444444",
+            Some("analytics-uuid-9999"),
             "11111111-2222-4333-8444-555555555555",
             "1798453537",
             1_735_000_000_000,
@@ -1327,16 +1402,28 @@ mod tests {
         assert_eq!(ev_json["events"][0]["version"], "v1.27.47");
         assert_eq!(ev_json["events"][0]["payload"]["client_id"], 46941);
         assert_eq!(
+            ev_json["events"][0]["payload"]["analytics_id"],
+            "analytics-uuid-9999"
+        );
+        assert_eq!(
             ev_json["events"][0]["payload"]["session_id"],
             "11111111-2222-4333-8444-555555555555"
         );
+        assert_eq!(ev_json["events"][0]["payload"]["queue_id"], "q-1111");
+        assert_eq!(ev_json["events"][0]["payload"]["queue_source_id"], "qs-2222");
+        assert_eq!(ev_json["events"][0]["payload"]["page_name"], "home");
+        assert_eq!(ev_json["events"][0]["payload"]["source"], "more-of-what-you-like");
+        assert_eq!(ev_json["events"][0]["payload"]["playlist_position"], 3);
         assert_eq!(ev_json["events"][0]["payload"]["player_type"], "MaestroHLSMSE");
         assert_eq!(ev_json["events"][0]["payload"]["protocol"], "hls");
         assert_eq!(ev_json["events"][0]["payload"]["action"], "play");
         assert_eq!(ev_json["events"][0]["payload"]["track"], "soundcloud:tracks:987654321");
         assert_eq!(ev_json["events"][0]["payload"]["track_owner"], "soundcloud:users:777");
         assert_eq!(ev_json["events"][0]["payload"]["user"], "soundcloud:users:4242");
-        assert_eq!(ev_json["events"][0]["payload"]["in_playlist"], "soundcloud:playlists:555");
+        assert_eq!(
+            ev_json["events"][0]["payload"]["in_playlist"],
+            "soundcloud:system-playlists:personalized-tracks::4242"
+        );
         assert_eq!(ev_json["events"][0]["payload"]["playhead_position"], 0);
         assert_eq!(ev_json["events"][0]["payload"]["track_length"], 185_000);
         assert_eq!(ev_json["events"][0]["payload"]["track_authorization"], "auth_token_123");
@@ -1346,9 +1433,10 @@ mod tests {
             Some(4242),
             "pause",
             5000,
-            None,
+            &AudioEventContext::default(),
             "manual",
             "111111-222222-333333-444444",
+            Some("analytics-uuid-9999"),
             "11111111-2222-4333-8444-555555555555",
             "1798453537",
             1_735_000_005_000,

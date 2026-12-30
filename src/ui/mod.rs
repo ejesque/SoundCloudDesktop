@@ -6,7 +6,8 @@ pub mod theme;
 pub mod views;
 pub mod waveform;
 
-use crate::api::SoundCloudClient;
+use crate::api::endpoints::AudioEventContext;
+use crate::api::{SoundCloudClient, generate_anonymous_id, generate_uuid_v4};
 use crate::assets::{Assets, Icon as AppIcon};
 use crate::audio::{AudioEngine, PlaybackStatus};
 use crate::auth::{AuthEvent, InAppAuthSession};
@@ -48,7 +49,7 @@ use rust_glass::input::Key;
 use rust_glass::prelude::*;
 use rust_glass::Waker;
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
 enum AsyncEvent {
@@ -216,6 +217,12 @@ pub struct SoundCloudApp {
     queue_index: Option<usize>,
     active_playlist_key: Option<String>,
     active_context_urn: Option<String>,
+    play_queue_id: String,
+    play_queue_source_id: String,
+    active_play_page_name: Option<String>,
+    active_play_page_urn: Option<String>,
+    active_play_source: Option<String>,
+    last_home_loaded_at: Option<Instant>,
     loading_playlist_key: Option<String>,
     play_session_seq: u64,
     play_started_reported_seq: u64,
@@ -251,7 +258,11 @@ struct AppToast {
 
 impl SoundCloudApp {
     pub fn new(rt: Handle) -> Self {
-        let config = AppConfig::load();
+        let mut config = AppConfig::load();
+        if config.anonymous_id.trim().is_empty() {
+            config.anonymous_id = generate_anonymous_id();
+            config.save();
+        }
 
         let initial_cid = if !config.manual_client_id.trim().is_empty() {
             config.manual_client_id.clone()
@@ -284,6 +295,7 @@ impl SoundCloudApp {
             active_socks.as_deref(),
         )
         .expect("Failed to initialize HTTP client");
+        client.set_anonymous_id(config.anonymous_id.clone());
 
         let audio = AudioEngine::new(client.clone(), rt.clone(), config.volume, config.muted);
         audio.set_equalizer(config.equalizer.enabled, config.equalizer.bands_db);
@@ -347,6 +359,12 @@ impl SoundCloudApp {
             queue_index: None,
             active_playlist_key: None,
             active_context_urn: None,
+            play_queue_id: generate_uuid_v4(),
+            play_queue_source_id: generate_uuid_v4(),
+            active_play_page_name: Some("home".to_string()),
+            active_play_page_urn: None,
+            active_play_source: Some("home".to_string()),
+            last_home_loaded_at: None,
             loading_playlist_key: None,
             play_session_seq: 0,
             play_started_reported_seq: 0,
@@ -838,6 +856,7 @@ impl SoundCloudApp {
                         let uid = user.id;
                         let tier = user.subscription_label();
                         let name = user.display_name().to_string();
+                        self.client.set_analytics_id(user.analytics_id.clone());
                         self.me = Some(user);
                         self.spawn_load_social_ids(uid);
                         self.spawn_load_library(uid);
@@ -890,6 +909,7 @@ impl SoundCloudApp {
                     }
                     if !mixed.is_empty() {
                         self.home.mixed_selections = mixed;
+                        self.last_home_loaded_at = Some(Instant::now());
                     }
                     if !suggested.is_empty() {
                         self.home.suggested_users = suggested;
@@ -1115,6 +1135,7 @@ impl SoundCloudApp {
                             if !playable.is_empty() {
                                 self.active_playlist_key = Some(playlist_key);
                                 self.active_context_urn = ctx_urn;
+                                self.capture_play_origin_from_route(true);
                                 self.queue = playable;
                                 self.play_queue_index(0);
                                 ctx.request_repaint();
@@ -1269,6 +1290,7 @@ impl SoundCloudApp {
                 } => {
                     self.active_playlist_key = None;
                     self.active_context_urn = self.context_urn_for_current_route();
+                    self.capture_play_origin_from_route(context_queue.is_some());
                     self.loading_playlist_key = None;
                     ctx.request_repaint();
                     if let Some(reason) = self
@@ -1308,6 +1330,7 @@ impl SoundCloudApp {
                 AppAction::PlayTrackAtFraction { track, fraction } => {
                     self.active_playlist_key = None;
                     self.active_context_urn = self.context_urn_for_current_route();
+                    self.capture_play_origin_from_route(false);
                     self.loading_playlist_key = None;
                     ctx.request_repaint();
                     if let Some(reason) = self
@@ -1357,6 +1380,24 @@ impl SoundCloudApp {
                     }
                 }
                 AppAction::Seek(secs) => {
+                    let prev_snap = self.audio.snapshot();
+                    let was_playing = prev_snap.status == PlaybackStatus::Playing;
+                    if was_playing && self.play_started_reported_seq == self.play_session_seq {
+                        if let Some(tr) = self.current_track().cloned() {
+                            self.spawn_report_playback_event(
+                                tr.clone(),
+                                "pause",
+                                (prev_snap.position_secs * 1000.0) as u64,
+                                "manual",
+                            );
+                            self.spawn_report_playback_event(
+                                tr,
+                                "play",
+                                (secs * 1000.0) as u64,
+                                "manual",
+                            );
+                        }
+                    }
                     self.audio.seek(secs);
                     self.last_checkpoint_secs = secs;
                     self.lyrics_view_state.force_resync_scroll();
@@ -2188,7 +2229,11 @@ impl SoundCloudApp {
     fn on_route_entered(&mut self, route: &Route) {
         match route {
             Route::Home => {
-                if self.home.mixed_selections.is_empty() && !self.home.loading {
+                let stale = self
+                    .last_home_loaded_at
+                    .map(|t| t.elapsed() >= Duration::from_secs(300))
+                    .unwrap_or(true);
+                if (self.home.mixed_selections.is_empty() || stale) && !self.home.loading {
                     self.spawn_load_home();
                 }
             }
@@ -2254,12 +2299,95 @@ impl SoundCloudApp {
         }
     }
 
+    fn capture_play_origin_from_route(&mut self, new_queue: bool) {
+        if new_queue {
+            self.play_queue_id = generate_uuid_v4();
+        }
+        let (page_name, page_urn, source) = match &self.route {
+            Route::Home => ("home", None, "home"),
+            Route::Feed => ("stream", None, "stream"),
+            Route::Library(tab) => {
+                let src = match tab {
+                    LibraryTab::History => "history",
+                    LibraryTab::Likes => "likes",
+                    _ => "library",
+                };
+                ("library", None, src)
+            }
+            Route::Search => ("search", None, "search"),
+            Route::TrackDetail(tid) => (
+                "track",
+                (*tid != 0).then(|| format!("soundcloud:tracks:{tid}")),
+                "track-page",
+            ),
+            Route::PlaylistDetail(pid) => (
+                "playlist",
+                (*pid != 0).then(|| format!("soundcloud:playlists:{pid}")),
+                "playlist",
+            ),
+            Route::SystemPlaylist(urn) => {
+                let src = if urn.contains("personalized-tracks") {
+                    "more-of-what-you-like"
+                } else {
+                    "system-playlist"
+                };
+                (
+                    "system-playlist",
+                    (!urn.trim().is_empty()).then(|| urn.clone()),
+                    src,
+                )
+            }
+            Route::Profile(uid, _) => (
+                "user-profile",
+                (*uid != 0).then(|| format!("soundcloud:users:{uid}")),
+                "user-profile",
+            ),
+            Route::Notifications => ("notifications", None, "notifications"),
+            Route::Settings => ("settings", None, "settings"),
+        };
+        self.active_play_page_name = Some(page_name.to_string());
+        self.active_play_page_urn = page_urn;
+        self.active_play_source = Some(source.to_string());
+    }
+
+    /// Flushes a closing EventGateway `pause` event (and `/me/play-history` if >= 1s listened)
+    /// for the currently playing track before switching/skipping to another track so SoundCloud's
+    /// analytics and recommendation engine receives exact listen duration!
+    fn flush_closing_pause_for_current(&mut self, trigger: &'static str) {
+        if self.play_session_seq == 0 {
+            return;
+        }
+        let snap = self.audio.snapshot();
+        if snap.status != PlaybackStatus::Playing {
+            return;
+        }
+        let Some(prev_track) = self.current_track().cloned() else {
+            return;
+        };
+        if self.play_history_reported_seq != self.play_session_seq && snap.position_secs >= 1.0 {
+            self.play_history_reported_seq = self.play_session_seq;
+            self.record_track_played_official(prev_track.clone());
+        }
+        if self.play_started_reported_seq == self.play_session_seq {
+            self.spawn_report_playback_event(
+                prev_track,
+                "pause",
+                (snap.position_secs * 1000.0) as u64,
+                trigger,
+            );
+        }
+    }
+
     fn play_queue_index(&mut self, idx: usize) {
         let Some(track) = self.queue.get(idx).cloned() else {
             return;
         };
+        // Report exact closing playhead for the outgoing track before replacing it
+        self.flush_closing_pause_for_current("manual");
+
         self.queue_index = Some(idx);
         self.play_session_seq = self.play_session_seq.wrapping_add(1).max(1);
+        self.play_queue_source_id = generate_uuid_v4();
         self.last_checkpoint_secs = 0.0;
         self.last_playback_error = None;
         self.audio.play_track(
@@ -2373,8 +2501,16 @@ impl SoundCloudApp {
         trigger: &'static str,
     ) {
         let client = self.client.clone();
-        let ctx_urn = self.active_context_urn.clone();
         let my_user_id = self.me.as_ref().map(|u| u.id);
+        let event_ctx = AudioEventContext {
+            context_urn: self.active_context_urn.clone(),
+            playlist_position: self.queue_index,
+            queue_id: Some(self.play_queue_id.clone()),
+            queue_source_id: Some(self.play_queue_source_id.clone()),
+            page_name: self.active_play_page_name.clone(),
+            page_urn: self.active_play_page_urn.clone(),
+            source: self.active_play_source.clone(),
+        };
         self.rt.spawn(async move {
             if let Err(e) = client
                 .report_playback_event(
@@ -2382,7 +2518,7 @@ impl SoundCloudApp {
                     my_user_id,
                     action,
                     playhead_ms,
-                    ctx_urn.as_deref(),
+                    &event_ctx,
                     trigger,
                 )
                 .await
@@ -3012,6 +3148,7 @@ impl SoundCloudApp {
 
 impl Drop for SoundCloudApp {
     fn drop(&mut self) {
+        self.flush_closing_pause_for_current("manual");
         self.audio.stop();
         if let Some(auth) = self.in_app_auth.take() {
             auth.cancel();
