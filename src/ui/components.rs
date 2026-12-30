@@ -482,13 +482,14 @@ pub fn show_glass_tab_bar(
 
     if pill_vis > 0.01 {
         let mut glass = thumb_glass(ui.ctx, thumb, &f, Color::TRANSPARENT, 1.0);
-        // Pure transparent Liquid Glass lens (NO opaque dark rounded rectangle underneath!)
+        // Pure crystal-clear Liquid Glass lens: blur MUST stay 0.0 so the active tab text/icon
+        // underneath the lens stays 100% razor-sharp while the curved rim refracts cleanly!
         glass.material.tint = None;
-        glass.material.blur = lerp(4.0, 0.0, lift);
-        glass.material.refraction = lerp(12.0, glass.material.refraction * 0.90, lift);
-        glass.material.depth = lerp(10.0, glass.material.depth * 0.78, lift);
-        glass.material.outer_refraction = lerp(2.0, glass.material.outer_refraction, lift);
-        glass.material.outer_depth = lerp(3.0, glass.material.outer_depth, lift);
+        glass.material.blur = 0.0;
+        glass.material.refraction = lerp(6.0, glass.material.refraction * 0.90, lift);
+        glass.material.depth = lerp(6.5, glass.material.depth * 0.78, lift);
+        glass.material.outer_refraction = lerp(1.5, glass.material.outer_refraction, lift);
+        glass.material.outer_depth = lerp(2.5, glass.material.outer_depth, lift);
         glass.material.dispersion = 0.012 * lift;
         let dark = if pal.is_dark { 1.0 } else { 0.0 };
         glass.material.rim = lerp(0.62, 0.30, dark);

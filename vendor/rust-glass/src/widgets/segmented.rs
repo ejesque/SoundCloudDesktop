@@ -183,14 +183,14 @@ impl Widget for Segmented<'_> {
         let lift = f.lift.clamp(0.0, 1.0);
         let text_c = Color::BLACK.lerp(Color::WHITE, ui.surface.darkness());
         let quiet_c = ui.surface.secondary_color().fade(0.78);
-        // Pure Liquid Glass lens without any dark opaque fill platter underneath!
+        // Pure crystal-clear Liquid Glass lens: blur MUST stay 0.0 so labels stay razor-sharp!
         let mut glass = thumb_glass(ui.ctx, thumb, &f, Color::TRANSPARENT, k);
         glass.material.tint = None;
-        glass.material.blur = lerp(4.0, 0.0, lift);
-        glass.material.refraction = lerp(12.0, glass.material.refraction * 0.88, lift);
-        glass.material.depth = lerp(10.0, glass.material.depth * 0.74, lift);
-        glass.material.outer_refraction = lerp(2.0, glass.material.outer_refraction, lift);
-        glass.material.outer_depth = lerp(3.0, glass.material.outer_depth, lift);
+        glass.material.blur = 0.0;
+        glass.material.refraction = lerp(6.0, glass.material.refraction * 0.88, lift);
+        glass.material.depth = lerp(6.5, glass.material.depth * 0.74, lift);
+        glass.material.outer_refraction = lerp(1.5, glass.material.outer_refraction, lift);
+        glass.material.outer_depth = lerp(2.5, glass.material.outer_depth, lift);
         glass.material.dispersion = 0.01 * lift;
         let dark_rim = ui.surface.darkness();
         glass.material.rim = lerp(0.70, 0.32, dark_rim);
