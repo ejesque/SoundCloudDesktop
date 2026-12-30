@@ -1,6 +1,6 @@
 [package]
 name = "soundcloud-rs"
-version = "0.1.22"
+version = "0.1.23"
 edition = "2024"
 description = "SoundCloudDesktop — pure-Rust SoundCloud desktop client with Liquid Glass UI, Go+ HLS/AES-128 audio engine and Discord Rich Presence"
 
