@@ -34,63 +34,73 @@ pub enum WaveformStyle {
     ClassicBars,
 }
 
-/// Visual theme for immersive Theater / Now Playing Mode (persisted in `AppConfig`).
+/// Visual layout / presentation style for Theater Mode (all themes dynamically inherit colors
+/// from the active track's cover artwork; persisted in `AppConfig`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TheaterTheme {
-    /// Adapts dynamically to the active track's cover artwork palette.
+    /// Balanced split stage with rounded artwork, mirrored FFT capsules & word-synced lyrics.
     #[default]
-    Adaptive,
-    /// 1. Pure OLED void with warm tungsten stage spotlight & champagne rim glow.
-    Obsidian,
-    /// 2. Arctic midnight with sweeping emerald, glacier cyan & polar violet aurora curtains.
-    Aurora,
-    /// 3. Synthwave indigo with electric magenta, laser cyan & neon horizon glow.
-    CyberNeon,
-    /// 4. Velvety dusk plum with molten SoundCloud tangerine, coral rose & golden ember bloom.
-    SunsetEmber,
-    /// 5. Luxury theater velvet burgundy with ruby spotlight & rose-gold shimmer.
-    CrimsonVelvet,
-    /// 6. Abyssal marine midnight with bioluminescent seafoam & cerulean caustic drift.
-    DeepOcean,
-    /// 7. Cosmic ultraviolet nebula with luminous orchid, periwinkle & stardust mist.
-    AmethystMist,
-    /// 8. Analog hi-fi listening lounge with honey gold, roasted copper, cream ivory & vinyl halo.
-    WarmVinyl,
+    #[serde(alias = "Adaptive")]
+    Classic,
+    /// 1. Spinning 33 RPM vinyl record emerging from the album sleeve with grooves & tonearm.
+    #[serde(alias = "WarmVinyl")]
+    VinylTurntable,
+    /// 2. Widescreen 2.39:1 cinema letterbox bars with overhead volumetric stage spotlight.
+    #[serde(alias = "CrimsonVelvet")]
+    CinemaStage,
+    /// 3. Circular floating cover medallion encircled by live 360-degree radial FFT rays.
+    #[serde(alias = "Aurora")]
+    OrbitalHalo,
+    /// 4. Layered frosted Liquid Glass showcase cards floating over a vivid ambient backdrop.
+    #[serde(alias = "AmethystMist")]
+    GlassCard,
+    /// 5. Gallery-matted editorial album booklet with architectural hairline & fine FFT ticks.
+    #[serde(alias = "SunsetEmber")]
+    EditorialSplit,
+    /// 6. Pure OLED black zen focus with compact top header & oversized 36px cinema lyrics.
+    #[serde(alias = "Obsidian")]
+    MinimalFocus,
+    /// 7. Full-width panoramic concert-hall spectrum horizon pulsing behind the stage.
+    #[serde(alias = "CyberNeon")]
+    PulseWave,
+    /// 8. Symmetrical centered vertical pedestal with centered karaoke-style lyrics below.
+    #[serde(alias = "DeepOcean")]
+    SpotlightCenter,
 }
 
 impl TheaterTheme {
     pub const ALL: [Self; 9] = [
-        Self::Adaptive,
-        Self::Obsidian,
-        Self::Aurora,
-        Self::CyberNeon,
-        Self::SunsetEmber,
-        Self::CrimsonVelvet,
-        Self::DeepOcean,
-        Self::AmethystMist,
-        Self::WarmVinyl,
+        Self::Classic,
+        Self::VinylTurntable,
+        Self::CinemaStage,
+        Self::OrbitalHalo,
+        Self::GlassCard,
+        Self::EditorialSplit,
+        Self::MinimalFocus,
+        Self::PulseWave,
+        Self::SpotlightCenter,
     ];
 
     pub fn label(self, lang: Language) -> &'static str {
         match (self, lang) {
-            (Self::Adaptive, Language::Ru) => "По обложке",
-            (Self::Adaptive, Language::En) => "Cover Art",
-            (Self::Obsidian, Language::Ru) => "OLED Обсидиан",
-            (Self::Obsidian, Language::En) => "OLED Obsidian",
-            (Self::Aurora, Language::Ru) => "Северное сияние",
-            (Self::Aurora, Language::En) => "Aurora Borealis",
-            (Self::CyberNeon, Language::Ru) => "Кибер Неон",
-            (Self::CyberNeon, Language::En) => "Cyber Neon",
-            (Self::SunsetEmber, Language::Ru) => "Закатный уголь",
-            (Self::SunsetEmber, Language::En) => "Sunset Ember",
-            (Self::CrimsonVelvet, Language::Ru) => "Бордовый бархат",
-            (Self::CrimsonVelvet, Language::En) => "Crimson Velvet",
-            (Self::DeepOcean, Language::Ru) => "Глубокий океан",
-            (Self::DeepOcean, Language::En) => "Deep Ocean",
-            (Self::AmethystMist, Language::Ru) => "Аметист",
-            (Self::AmethystMist, Language::En) => "Amethyst Mist",
-            (Self::WarmVinyl, Language::Ru) => "Тёплый винил",
-            (Self::WarmVinyl, Language::En) => "Warm Vinyl",
+            (Self::Classic, Language::Ru) => "Классика",
+            (Self::Classic, Language::En) => "Classic",
+            (Self::VinylTurntable, Language::Ru) => "Винил",
+            (Self::VinylTurntable, Language::En) => "Vinyl Record",
+            (Self::CinemaStage, Language::Ru) => "Кинозал",
+            (Self::CinemaStage, Language::En) => "Cinema Stage",
+            (Self::OrbitalHalo, Language::Ru) => "Орбита",
+            (Self::OrbitalHalo, Language::En) => "Orbital Halo",
+            (Self::GlassCard, Language::Ru) => "Стекло",
+            (Self::GlassCard, Language::En) => "Frosted Glass",
+            (Self::EditorialSplit, Language::Ru) => "Журнал",
+            (Self::EditorialSplit, Language::En) => "Editorial",
+            (Self::MinimalFocus, Language::Ru) => "Минимализм",
+            (Self::MinimalFocus, Language::En) => "Minimal Focus",
+            (Self::PulseWave, Language::Ru) => "Эквалайзер",
+            (Self::PulseWave, Language::En) => "Pulse Wave",
+            (Self::SpotlightCenter, Language::Ru) => "Подиум",
+            (Self::SpotlightCenter, Language::En) => "Spotlight",
         }
     }
 }
@@ -527,7 +537,7 @@ impl Default for AppConfig {
             smooth_animations: true,
             reactive_background: true,
             theater_show_lyrics: true,
-            theater_theme: TheaterTheme::Adaptive,
+            theater_theme: TheaterTheme::Classic,
             waveform_style: WaveformStyle::Mirrored,
             volume: 0.8,
             muted: false,
@@ -781,12 +791,15 @@ mod tests {
         let cfg = AppConfig::default();
         assert!(cfg.reactive_background);
         assert!(cfg.theater_show_lyrics);
-        assert_eq!(cfg.theater_theme, TheaterTheme::Adaptive);
+        assert_eq!(cfg.theater_theme, TheaterTheme::Classic);
         assert_eq!(TheaterTheme::ALL.len(), 9);
         for theme in TheaterTheme::ALL {
             assert!(!theme.label(Language::Ru).is_empty());
             assert!(!theme.label(Language::En).is_empty());
         }
+        // Legacy v0.1.18 theme names deserialize seamlessly via serde aliases
+        let legacy: TheaterTheme = serde_json::from_str("\"Aurora\"").unwrap();
+        assert_eq!(legacy, TheaterTheme::OrbitalHalo);
     }
 
     #[test]
