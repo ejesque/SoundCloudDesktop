@@ -508,9 +508,6 @@ impl Widget for TextEdit<'_> {
             p.fill(cr.shrink(1.5), Corner::Capsule, bg);
             p.icon(c, 12.0, Icon::Close, fg);
         }
-        if f > 0.01 && self.frame {
-            ui.painter().stroke(r.rect.expand(2.0), corner, 2.0, accent.alpha(0.55 * f.clamp(0.0, 1.0)));
-        }
         let role = if self.password {
             Role::PasswordInput
         } else if multi {

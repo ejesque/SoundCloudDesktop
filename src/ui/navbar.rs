@@ -393,14 +393,6 @@ pub fn show_navbar(
                     let _ = ui.ctx.prepare_glass(Id::new("navbar_search_glass"), &mut g, false);
                     let mut p = ui.painter();
                     p.glass(&g);
-                    if focus_t > 0.01 {
-                        p.stroke(
-                            glass_rect,
-                            Corner::Capsule,
-                            1.3,
-                            SC_ORANGE.alpha(0.62 * focus_t),
-                        );
-                    }
                     let ic = Rect::from_center_size(
                         vec2(search_box.min.x + 16.0, search_box.center().y),
                         Vec2::splat(14.0),

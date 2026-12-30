@@ -641,9 +641,10 @@ impl Context {
             self.active = None;
         }
         self.settle_focus();
-        if self.input.take_key(Key::Tab) {
-            self.move_focus(if self.input.modifiers.shift { -1 } else { 1 });
-        }
+        // Tab keyboard focus traversal is completely disabled so pressing Tab never
+        // focuses controls or draws focus outlines anywhere.
+        let _ = self.input.take_key(Key::Tab);
+        self.focus_by_key = false;
         self.move_in_menu();
         self.focus_list.clear();
         self.menu_rows.clear();
@@ -1288,17 +1289,11 @@ impl Context {
         }
     }
 
-    /// Lets `id` take keyboard focus with Tab. Call it every frame the widget is
-    /// visible.
+    /// Registers `id` only for keeping an explicitly-clicked text editor alive.
+    /// Tab keyboard focus traversal is completely disabled.
     pub fn focusable(&mut self, id: Id) {
         if self.hidden > 0 {
             return;
-        }
-        self.focus_list.push((id, self.input_layer));
-        if self.access.on
-            && let Some(n) = self.access.nodes.iter_mut().rev().find(|n| n.id == id)
-        {
-            n.focusable = true;
         }
         if self.focus == Some(id) {
             self.focus_seen = true;
@@ -1308,21 +1303,15 @@ impl Context {
     pub fn set_focus(&mut self, id: Option<Id>) {
         self.focus = id;
         self.focus_seen = true;
+        self.focus_by_key = false;
     }
-    /// Gives keyboard focus to `id` the way the Tab key does: the focus ring
-    /// shows, and a scroll area around the widget brings it into view. Use it
-    /// to move between widgets of your own with the arrow keys.
-    pub fn move_focus_to(&mut self, id: Id) {
-        self.focus = Some(id);
-        self.focus_seen = true;
-        self.focus_by_key = true;
-        self.reveal = Some((id, 3));
-        self.repaint = true;
+    /// Keyboard focus traversal is disabled globally.
+    pub fn move_focus_to(&mut self, _id: Id) {
+        self.focus_by_key = false;
     }
-    /// Returns `true` if `id` has focus from the keyboard, which is when the focus
-    /// ring shows.
-    pub fn shows_focus(&self, id: Id) -> bool {
-        self.focus == Some(id) && self.focus_by_key
+    /// Always returns `false` — focus rings and outlines are completely disabled.
+    pub fn shows_focus(&self, _id: Id) -> bool {
+        false
     }
     /// Keeps the keyboard focus on `layer` and the layers above it. Something
     /// that blocks the window below it calls this in every frame it is open,
@@ -1412,7 +1401,7 @@ impl Context {
         }
         if let Some(i) = next {
             self.focus = Some(rows[i].id);
-            self.focus_by_key = true;
+            self.focus_by_key = false;
             self.reveal = Some((rows[i].id, 3));
             self.repaint = true;
         }
@@ -1453,20 +1442,9 @@ impl Context {
         self.focus_list.retain(|&(_, layer)| above(layer) >= floor);
     }
 
-    fn move_focus(&mut self, dir: i32) {
-        if self.focus_list.is_empty() {
-            return;
-        }
-        let n = self.focus_list.len() as i32;
-        let at = self.focus.and_then(|f| self.focus_list.iter().position(|x| x.0 == f));
-        let next = match at {
-            Some(i) => (i as i32 + dir).rem_euclid(n),
-            None if dir > 0 => 0,
-            None => n - 1,
-        };
-        self.focus = Some(self.focus_list[next as usize].0);
-        self.focus_by_key = true;
-        self.reveal = self.focus.map(|id| (id, 3));
+    #[allow(dead_code)]
+    fn move_focus(&mut self, _dir: i32) {
+        self.focus_by_key = false;
     }
 
     /// Registers a scroll area and returns the wheel movement it receives, on
@@ -1690,9 +1668,7 @@ impl Context {
         self.repaint = true;
         match &a {
             Action::Focus => {
-                self.focus = Some(id);
-                self.focus_by_key = true;
-                self.reveal = Some((id, 3));
+                self.focus_by_key = false;
             }
             Action::Blur => {
                 if self.focus == Some(id) {
@@ -1701,8 +1677,7 @@ impl Context {
             }
             // Steps arrive as arrow keys, which every adjustable widget handles.
             Action::Increment | Action::Decrement => {
-                self.focus = Some(id);
-                self.focus_by_key = true;
+                self.focus_by_key = false;
                 let k = if a == Action::Increment { Key::Right } else { Key::Left };
                 self.input.keys.push((k, Default::default()));
             }
