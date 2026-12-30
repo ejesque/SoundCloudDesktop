@@ -1452,13 +1452,6 @@ impl SoundCloudApp {
                         }
                     }
                 }
-                AppAction::SetTheaterTheme(theme) => {
-                    if self.config.theater_theme != theme {
-                        self.config.theater_theme = theme;
-                        self.config.save();
-                        self.lyrics_view_state.force_resync_scroll();
-                    }
-                }
                 AppAction::ToggleFullscreen => {
                     ctx.toggle_fullscreen_window();
                 }
@@ -3737,7 +3730,6 @@ impl rust_glass::App for SoundCloudApp {
                 cur_track_clone.as_ref(),
                 cur_lyrics,
                 self.config.theater_show_lyrics,
-                self.config.theater_theme,
                 self.theater_settings_open,
                 snap.position_secs,
                 snap.duration_secs,

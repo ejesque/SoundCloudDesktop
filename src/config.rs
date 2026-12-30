@@ -34,77 +34,6 @@ pub enum WaveformStyle {
     ClassicBars,
 }
 
-/// Visual layout / presentation style for Theater Mode (all themes dynamically inherit colors
-/// from the active track's cover artwork; persisted in `AppConfig`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum TheaterTheme {
-    /// 1. Classic split: rounded cover art + capsule spectrum on the left, synced lyrics on the right.
-    #[default]
-    #[serde(alias = "Adaptive")]
-    Classic,
-    /// 2. Pure OLED minimal: slim top track strip + oversized 36px full-width lyrics.
-    #[serde(alias = "Obsidian")]
-    MinimalFocus,
-    /// 3. Full-bleed edge-to-edge cover art backdrop with floating top-left pill & centered lyrics.
-    #[serde(alias = "PulseWave", alias = "CyberNeon")]
-    FullBleed,
-    /// 4. 2.39:1 widescreen letterbox cinema with centered hero artwork & 2-line movie subtitles.
-    #[serde(alias = "CinemaStage", alias = "CrimsonVelvet")]
-    CinemaSubtitles,
-    /// 5. Dedicated 12-inch spinning vinyl turntable (cover = center label) + tonearm + liner notes.
-    #[serde(alias = "VinylTurntable", alias = "WarmVinyl")]
-    VinylLounge,
-    /// 6. Giant 360-degree 64-ray circular FFT audio orb around cover + 3-line focus lyrics HUD.
-    #[serde(alias = "OrbitalHalo", alias = "Aurora")]
-    AuraPulse,
-    /// 7. Flipped Swiss magazine spread: giant left lyrics with active marker bar + right poster stack.
-    #[serde(alias = "EditorialSplit", alias = "SunsetEmber")]
-    EditorialPoster,
-    /// 8. visionOS floating frosted Liquid Glass card centered over lush GPU-blurred cover art.
-    #[serde(alias = "GlassCard", alias = "AmethystMist")]
-    GlassStage,
-    /// 9. Symmetrical vertical concert hall: diagonal stage beams, top pedestal & centered karaoke.
-    #[serde(alias = "DeepOcean")]
-    SpotlightCenter,
-}
-
-impl TheaterTheme {
-    pub const ALL: [Self; 9] = [
-        Self::Classic,
-        Self::MinimalFocus,
-        Self::FullBleed,
-        Self::CinemaSubtitles,
-        Self::VinylLounge,
-        Self::AuraPulse,
-        Self::EditorialPoster,
-        Self::GlassStage,
-        Self::SpotlightCenter,
-    ];
-
-    pub fn label(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::Classic, Language::Ru) => "Классика",
-            (Self::Classic, Language::En) => "Classic",
-            (Self::MinimalFocus, Language::Ru) => "Минимализм",
-            (Self::MinimalFocus, Language::En) => "Minimal Focus",
-            (Self::FullBleed, Language::Ru) => "Обложка",
-            (Self::FullBleed, Language::En) => "Full Bleed",
-            (Self::CinemaSubtitles, Language::Ru) => "Субтитры",
-            (Self::CinemaSubtitles, Language::En) => "Subtitles",
-            (Self::VinylLounge, Language::Ru) => "Винил",
-            (Self::VinylLounge, Language::En) => "Vinyl Deck",
-            (Self::AuraPulse, Language::Ru) => "Спектр",
-            (Self::AuraPulse, Language::En) => "Aura Pulse",
-            (Self::EditorialPoster, Language::Ru) => "Постер",
-            (Self::EditorialPoster, Language::En) => "Editorial",
-            (Self::GlassStage, Language::Ru) => "Карточка",
-            (Self::GlassStage, Language::En) => "Glass Card",
-            (Self::SpotlightCenter, Language::Ru) => "Концерт",
-            (Self::SpotlightCenter, Language::En) => "Spotlight",
-        }
-    }
-}
-
 pub const EQ_BAND_COUNT: usize = 8;
 pub const EQ_FREQUENCIES_HZ: [f32; EQ_BAND_COUNT] =
     [60.0, 150.0, 400.0, 1000.0, 2400.0, 6000.0, 12000.0, 16000.0];
@@ -509,7 +438,6 @@ pub struct AppConfig {
     pub smooth_animations: bool,
     pub reactive_background: bool,
     pub theater_show_lyrics: bool,
-    pub theater_theme: TheaterTheme,
     pub waveform_style: WaveformStyle,
     pub volume: f32,
     pub muted: bool,
@@ -537,7 +465,6 @@ impl Default for AppConfig {
             smooth_animations: true,
             reactive_background: true,
             theater_show_lyrics: true,
-            theater_theme: TheaterTheme::Classic,
             waveform_style: WaveformStyle::Mirrored,
             volume: 0.8,
             muted: false,
@@ -791,17 +718,6 @@ mod tests {
         let cfg = AppConfig::default();
         assert!(cfg.reactive_background);
         assert!(cfg.theater_show_lyrics);
-        assert_eq!(cfg.theater_theme, TheaterTheme::Classic);
-        assert_eq!(TheaterTheme::ALL.len(), 9);
-        for theme in TheaterTheme::ALL {
-            assert!(!theme.label(Language::Ru).is_empty());
-            assert!(!theme.label(Language::En).is_empty());
-        }
-        // Legacy v0.1.18 theme names deserialize seamlessly via serde aliases
-        let legacy: TheaterTheme = serde_json::from_str("\"Aurora\"").unwrap();
-        assert_eq!(legacy, TheaterTheme::AuraPulse);
-        let legacy_v19: TheaterTheme = serde_json::from_str("\"VinylTurntable\"").unwrap();
-        assert_eq!(legacy_v19, TheaterTheme::VinylLounge);
     }
 
     #[test]

@@ -1,5 +1,4 @@
 use crate::api::endpoints::{SearchCategory, SearchDurationFilter, SearchTimeFilter};
-use crate::config::TheaterTheme;
 use crate::models::{Playlist, Track, User};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +84,6 @@ pub enum AppAction {
     ToggleTheaterSettings,
     CloseTheaterSettings,
     SetTheaterShowLyrics(bool),
-    SetTheaterTheme(TheaterTheme),
     ToggleFullscreen,
     AddToQueue(Track),
     PlayQueueIndex(usize),
