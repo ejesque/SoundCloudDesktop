@@ -1080,6 +1080,9 @@ impl SoundCloudApp {
                         Err(e) => LyricsLoadState::Error(e),
                     };
                     self.lyrics_cache.insert(track_id, state);
+                    if self.current_track().map(|t| t.id) == Some(track_id) {
+                        self.lyrics_view_state.force_resync_scroll();
+                    }
                 }
                 AsyncEvent::PlaylistLoaded {
                     playlist_id,
@@ -1356,6 +1359,7 @@ impl SoundCloudApp {
                 AppAction::Seek(secs) => {
                     self.audio.seek(secs);
                     self.last_checkpoint_secs = secs;
+                    self.lyrics_view_state.force_resync_scroll();
                     let snap = self.audio.snapshot();
                     self.sync_discord_rpc(
                         snap.status == PlaybackStatus::Playing,
@@ -1404,6 +1408,7 @@ impl SoundCloudApp {
                 AppAction::ToggleLyricsMode => {
                     self.lyrics_open = !self.lyrics_open;
                     if self.lyrics_open {
+                        self.lyrics_view_state.force_resync_scroll();
                         self.ensure_lyrics_loaded_for_current(false);
                     } else {
                         self.lyrics_hide_ui = false;
@@ -1441,6 +1446,7 @@ impl SoundCloudApp {
                     if self.config.theater_show_lyrics != enabled {
                         self.config.theater_show_lyrics = enabled;
                         self.config.save();
+                        self.lyrics_view_state.force_resync_scroll();
                         if enabled && self.lyrics_open {
                             self.ensure_lyrics_loaded_for_current(false);
                         }
@@ -1450,6 +1456,7 @@ impl SoundCloudApp {
                     if self.config.theater_theme != theme {
                         self.config.theater_theme = theme;
                         self.config.save();
+                        self.lyrics_view_state.force_resync_scroll();
                     }
                 }
                 AppAction::ToggleFullscreen => {

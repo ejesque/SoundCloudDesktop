@@ -38,32 +38,32 @@ pub enum WaveformStyle {
 /// from the active track's cover artwork; persisted in `AppConfig`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TheaterTheme {
-    /// Balanced split stage with rounded artwork, mirrored FFT capsules & word-synced lyrics.
+    /// 1. Classic split: rounded cover art + capsule spectrum on the left, synced lyrics on the right.
     #[default]
     #[serde(alias = "Adaptive")]
     Classic,
-    /// 1. Spinning 33 RPM vinyl record emerging from the album sleeve with grooves & tonearm.
-    #[serde(alias = "WarmVinyl")]
-    VinylTurntable,
-    /// 2. Widescreen 2.39:1 cinema letterbox bars with overhead volumetric stage spotlight.
-    #[serde(alias = "CrimsonVelvet")]
-    CinemaStage,
-    /// 3. Circular floating cover medallion encircled by live 360-degree radial FFT rays.
-    #[serde(alias = "Aurora")]
-    OrbitalHalo,
-    /// 4. Layered frosted Liquid Glass showcase cards floating over a vivid ambient backdrop.
-    #[serde(alias = "AmethystMist")]
-    GlassCard,
-    /// 5. Gallery-matted editorial album booklet with architectural hairline & fine FFT ticks.
-    #[serde(alias = "SunsetEmber")]
-    EditorialSplit,
-    /// 6. Pure OLED black zen focus with compact top header & oversized 36px cinema lyrics.
+    /// 2. Pure OLED minimal: slim top track strip + oversized 36px full-width lyrics.
     #[serde(alias = "Obsidian")]
     MinimalFocus,
-    /// 7. Full-width panoramic concert-hall spectrum horizon pulsing behind the stage.
-    #[serde(alias = "CyberNeon")]
-    PulseWave,
-    /// 8. Symmetrical centered vertical pedestal with centered karaoke-style lyrics below.
+    /// 3. Full-bleed edge-to-edge cover art backdrop with floating top-left pill & centered lyrics.
+    #[serde(alias = "PulseWave", alias = "CyberNeon")]
+    FullBleed,
+    /// 4. 2.39:1 widescreen letterbox cinema with centered hero artwork & 2-line movie subtitles.
+    #[serde(alias = "CinemaStage", alias = "CrimsonVelvet")]
+    CinemaSubtitles,
+    /// 5. Dedicated 12-inch spinning vinyl turntable (cover = center label) + tonearm + liner notes.
+    #[serde(alias = "VinylTurntable", alias = "WarmVinyl")]
+    VinylLounge,
+    /// 6. Giant 360-degree 64-ray circular FFT audio orb around cover + 3-line focus lyrics HUD.
+    #[serde(alias = "OrbitalHalo", alias = "Aurora")]
+    AuraPulse,
+    /// 7. Flipped Swiss magazine spread: giant left lyrics with active marker bar + right poster stack.
+    #[serde(alias = "EditorialSplit", alias = "SunsetEmber")]
+    EditorialPoster,
+    /// 8. visionOS floating frosted Liquid Glass card centered over lush GPU-blurred cover art.
+    #[serde(alias = "GlassCard", alias = "AmethystMist")]
+    GlassStage,
+    /// 9. Symmetrical vertical concert hall: diagonal stage beams, top pedestal & centered karaoke.
     #[serde(alias = "DeepOcean")]
     SpotlightCenter,
 }
@@ -71,13 +71,13 @@ pub enum TheaterTheme {
 impl TheaterTheme {
     pub const ALL: [Self; 9] = [
         Self::Classic,
-        Self::VinylTurntable,
-        Self::CinemaStage,
-        Self::OrbitalHalo,
-        Self::GlassCard,
-        Self::EditorialSplit,
         Self::MinimalFocus,
-        Self::PulseWave,
+        Self::FullBleed,
+        Self::CinemaSubtitles,
+        Self::VinylLounge,
+        Self::AuraPulse,
+        Self::EditorialPoster,
+        Self::GlassStage,
         Self::SpotlightCenter,
     ];
 
@@ -85,21 +85,21 @@ impl TheaterTheme {
         match (self, lang) {
             (Self::Classic, Language::Ru) => "Классика",
             (Self::Classic, Language::En) => "Classic",
-            (Self::VinylTurntable, Language::Ru) => "Винил",
-            (Self::VinylTurntable, Language::En) => "Vinyl Record",
-            (Self::CinemaStage, Language::Ru) => "Кинозал",
-            (Self::CinemaStage, Language::En) => "Cinema Stage",
-            (Self::OrbitalHalo, Language::Ru) => "Орбита",
-            (Self::OrbitalHalo, Language::En) => "Orbital Halo",
-            (Self::GlassCard, Language::Ru) => "Стекло",
-            (Self::GlassCard, Language::En) => "Frosted Glass",
-            (Self::EditorialSplit, Language::Ru) => "Журнал",
-            (Self::EditorialSplit, Language::En) => "Editorial",
             (Self::MinimalFocus, Language::Ru) => "Минимализм",
             (Self::MinimalFocus, Language::En) => "Minimal Focus",
-            (Self::PulseWave, Language::Ru) => "Эквалайзер",
-            (Self::PulseWave, Language::En) => "Pulse Wave",
-            (Self::SpotlightCenter, Language::Ru) => "Подиум",
+            (Self::FullBleed, Language::Ru) => "Обложка",
+            (Self::FullBleed, Language::En) => "Full Bleed",
+            (Self::CinemaSubtitles, Language::Ru) => "Субтитры",
+            (Self::CinemaSubtitles, Language::En) => "Subtitles",
+            (Self::VinylLounge, Language::Ru) => "Винил",
+            (Self::VinylLounge, Language::En) => "Vinyl Deck",
+            (Self::AuraPulse, Language::Ru) => "Спектр",
+            (Self::AuraPulse, Language::En) => "Aura Pulse",
+            (Self::EditorialPoster, Language::Ru) => "Постер",
+            (Self::EditorialPoster, Language::En) => "Editorial",
+            (Self::GlassStage, Language::Ru) => "Карточка",
+            (Self::GlassStage, Language::En) => "Glass Card",
+            (Self::SpotlightCenter, Language::Ru) => "Концерт",
             (Self::SpotlightCenter, Language::En) => "Spotlight",
         }
     }
@@ -799,7 +799,9 @@ mod tests {
         }
         // Legacy v0.1.18 theme names deserialize seamlessly via serde aliases
         let legacy: TheaterTheme = serde_json::from_str("\"Aurora\"").unwrap();
-        assert_eq!(legacy, TheaterTheme::OrbitalHalo);
+        assert_eq!(legacy, TheaterTheme::AuraPulse);
+        let legacy_v19: TheaterTheme = serde_json::from_str("\"VinylTurntable\"").unwrap();
+        assert_eq!(legacy_v19, TheaterTheme::VinylLounge);
     }
 
     #[test]
