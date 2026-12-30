@@ -8,14 +8,35 @@ pub struct WaveformResponse {
     pub seek_fraction: Option<f64>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct PlayheadSmooth {
+const MAX_WAVE_BARS: usize = 420;
+
+#[derive(Clone, Copy)]
+struct WaveformAnimState {
     track_id: u64,
     progress: f32,
+    seek_target: f32,
+    seek_hold_until: f64,
+    bar_count: usize,
+    bar_fills: [f32; MAX_WAVE_BARS],
+    initialized: bool,
 }
 
-/// Computes smooth orange fill opacity (`0.0..=1.0`) for a waveform bar centered at `bar_center_x`
-/// against a continuous pixel playhead `play_x`, gliding smoothly over `fade_span` pixels
+impl Default for WaveformAnimState {
+    fn default() -> Self {
+        Self {
+            track_id: 0,
+            progress: 0.0,
+            seek_target: 0.0,
+            seek_hold_until: 0.0,
+            bar_count: 0,
+            bar_fills: [0.0; MAX_WAVE_BARS],
+            initialized: false,
+        }
+    }
+}
+
+/// Computes target orange fill (`0.0..=1.0`) for a waveform bar centered at `bar_center_x`
+/// against a continuous pixel playhead `play_x`, sweeping smoothly over `fade_span` pixels
 /// (zero height stretching, pure silky opacity fill).
 #[inline]
 pub(crate) fn bar_fill_opacity(bar_center_x: f32, play_x: f32, fade_span: f32) -> f32 {
@@ -23,6 +44,43 @@ pub(crate) fn bar_fill_opacity(bar_center_x: f32, play_x: f32, fade_span: f32) -
     let raw = ((play_x - (bar_center_x - half)) / (half * 2.0)).clamp(0.0, 1.0);
     // Smoothstep S-curve for buttery opacity transition
     raw * raw * (3.0 - 2.0 * raw)
+}
+
+/// Advances a single bar's displayed fill opacity smoothly toward `target` using
+/// frame-rate-independent exponential easing so every bar visibly fades in/out
+/// instead of snapping abruptly on normal playback or seek jumps.
+#[inline]
+pub(crate) fn step_bar_fill(current: f32, target: f32, dt: f32) -> f32 {
+    let dt = dt.clamp(0.0, 0.05);
+    if dt <= 0.0 {
+        return current;
+    }
+    // ~0.65s smooth bloom on fill-in, ~0.40s smooth fade on rewind/seek-back
+    let rate = if target >= current { 4.2 } else { 7.5 };
+    let k = 1.0 - (-rate * dt).exp();
+    let next = current + (target - current) * k;
+    if (target - next).abs() < 0.0015 {
+        target
+    } else {
+        next.clamp(0.0, 1.0)
+    }
+}
+
+fn resample_bar_fills(src: &[f32; MAX_WAVE_BARS], old_n: usize, new_n: usize) -> [f32; MAX_WAVE_BARS] {
+    let mut dst = [0.0f32; MAX_WAVE_BARS];
+    if old_n == 0 || new_n == 0 {
+        return dst;
+    }
+    let old_max = (old_n - 1).max(1) as f32;
+    let new_max = (new_n - 1).max(1) as f32;
+    for (i, slot) in dst.iter_mut().take(new_n).enumerate() {
+        let pos = (i as f32 / new_max) * old_max;
+        let lo = (pos.floor() as usize).min(old_n - 1);
+        let hi = (lo + 1).min(old_n - 1);
+        let frac = pos - lo as f32;
+        *slot = src[lo] + (src[hi] - src[lo]) * frac;
+    }
+    dst
 }
 
 /// High-FPS GPU-painted SoundCloud interactive waveform using `rust_glass::Painter`:
@@ -75,42 +133,139 @@ pub fn show_waveform(
         Tuning::SNAP,
     );
 
-    let target_progress = if is_active_track {
-        seek_fraction.unwrap_or(progress).clamp(0.0, 1.0) as f32
+    let bar_w = 2.4f32;
+    let gap = 1.4f32;
+    let step = bar_w + gap;
+    let bar_count = ((r.width() / step).floor() as usize).clamp(24, MAX_WAVE_BARS);
+    let fade_span = (step * 4.5).max(16.0);
+
+    let now = ui.ctx.time;
+    let dt = ui.ctx.dt.clamp(0.0, 0.05);
+    let reported_progress = if is_active_track {
+        progress.clamp(0.0, 1.0) as f32
     } else {
         0.0
     };
-    let smooth_prog_id = response.id.with(("wf_prog_smooth", track_id));
-    let active_progress = if is_active_track {
-        let mut st: PlayheadSmooth = ui.ctx.get(smooth_prog_id);
-        let jump = (target_progress - st.progress).abs();
-        if st.track_id != track_id || seek_fraction.is_some() || !is_playing || jump > 0.035 {
+
+    // Stable animation ID: track hero is unique per track so conditional banners above never
+    // reset fills, while stream cards keep per-slot IDs in case a track appears twice in Feed.
+    let anim_id = if on_dark_hero {
+        Id::new(("sc_wf_hero_anim", track_id))
+    } else {
+        response.id.with(("sc_wf_card_anim", track_id))
+    };
+    let mut st: WaveformAnimState = ui.ctx.get(anim_id);
+
+    let mut needs_anim_repaint = false;
+    let active_progress: f64 = if is_active_track {
+        if !st.initialized || st.track_id != track_id {
+            // First frame for this track: initialize playhead and bar fills cleanly in place.
+            let init_p = seek_fraction
+                .map(|f| f.clamp(0.0, 1.0) as f32)
+                .unwrap_or(reported_progress);
             st.track_id = track_id;
-            st.progress = target_progress;
-        } else {
-            // Advance smoothly by frame delta between audio ticks, then gently lock onto
-            // reported audio progress so the playhead glides pixel-by-pixel with zero lag.
-            let dt = ui.ctx.dt.clamp(0.0, 0.05);
-            if duration_secs > 0.25 {
-                st.progress += dt / (duration_secs as f32);
+            st.progress = init_p;
+            st.seek_target = init_p;
+            st.seek_hold_until = if seek_fraction.is_some() { now + 0.24 } else { 0.0 };
+            st.bar_count = bar_count;
+            st.initialized = true;
+            let init_play_x = r.min.x + init_p * r.width();
+            for i in 0..bar_count {
+                let cx = r.min.x + i as f32 * step + bar_w * 0.5;
+                st.bar_fills[i] = if init_p > 0.0001 {
+                    bar_fill_opacity(cx, init_play_x, fade_span)
+                } else {
+                    0.0
+                };
             }
-            let k = 1.0 - (-18.0 * dt).exp();
-            st.progress = (st.progress + (target_progress - st.progress) * k).clamp(0.0, 1.0);
+        } else {
+            if st.bar_count != bar_count {
+                st.bar_fills = resample_bar_fills(&st.bar_fills, st.bar_count, bar_count);
+                st.bar_count = bar_count;
+            }
+
+            if let Some(sf) = seek_fraction {
+                st.seek_target = sf.clamp(0.0, 1.0) as f32;
+                st.seek_hold_until = now + 0.24;
+            }
+
+            let target_p = if now < st.seek_hold_until {
+                st.seek_target
+            } else {
+                reported_progress
+            };
+
+            let diff = target_p - st.progress;
+            if now < st.seek_hold_until || diff.abs() > 0.025 {
+                // Smooth playhead glide on seek (never teleports or snaps back while audio seeks)
+                let k = 1.0 - (-16.0 * dt).exp();
+                st.progress = (st.progress + diff * k).clamp(0.0, 1.0);
+                if (target_p - st.progress).abs() < 0.0005 {
+                    st.progress = target_p;
+                } else {
+                    needs_anim_repaint = true;
+                }
+            } else if is_playing {
+                // Silky continuous sub-pixel advance at native refresh rate, gently phase-locked
+                // to the audio thread so there is zero buffer-chunk stepping or drift.
+                if duration_secs > 0.25 {
+                    st.progress += dt / (duration_secs as f32);
+                }
+                let k = 1.0 - (-10.0 * dt).exp();
+                st.progress = (st.progress + (target_p - st.progress) * k).clamp(0.0, 1.0);
+            } else {
+                let k = 1.0 - (-14.0 * dt).exp();
+                st.progress = (st.progress + diff * k).clamp(0.0, 1.0);
+                if (target_p - st.progress).abs() > 0.0005 {
+                    needs_anim_repaint = true;
+                }
+            }
         }
-        ui.ctx.set(smooth_prog_id, st);
         st.progress as f64
     } else {
+        if st.initialized && st.track_id == track_id {
+            if st.bar_count != bar_count {
+                st.bar_fills = resample_bar_fills(&st.bar_fills, st.bar_count, bar_count);
+                st.bar_count = bar_count;
+            }
+            for i in 0..bar_count {
+                if st.bar_fills[i] > 0.001 {
+                    st.bar_fills[i] = step_bar_fill(st.bar_fills[i], 0.0, dt);
+                    if st.bar_fills[i] > 0.001 {
+                        needs_anim_repaint = true;
+                    }
+                }
+            }
+        }
         0.0
     };
+
+    // Update each bar's animated fill opacity smoothly toward the playhead target.
+    let play_x = r.min.x + (active_progress as f32) * r.width();
+    if is_active_track && st.initialized {
+        for i in 0..bar_count {
+            let cx = r.min.x + i as f32 * step + bar_w * 0.5;
+            let target_fill = if active_progress > 0.0001 {
+                bar_fill_opacity(cx, play_x, fade_span)
+            } else {
+                0.0
+            };
+            let next_fill = step_bar_fill(st.bar_fills[i], target_fill, dt);
+            if (target_fill - next_fill).abs() > 0.002 {
+                needs_anim_repaint = true;
+            }
+            st.bar_fills[i] = next_fill;
+        }
+    }
+
+    ui.ctx.set(anim_id, st);
+    if needs_anim_repaint && ui.ctx.is_window_focused() {
+        ui.ctx.request_repaint();
+    }
 
     if !r.intersects(&ui.clip) {
         return WaveformResponse { seek_fraction };
     }
-
-    let bar_w = 2.4f32;
-    let gap = 1.4f32;
-    let step = bar_w + gap;
-    let bar_count = ((r.width() / step).floor() as usize).clamp(24, 420);
 
     let split_ratio = match style {
         WaveformStyle::Mirrored => 0.72,
@@ -176,10 +331,7 @@ pub fn show_waveform(
         .map(|(cx, label)| (*cx, ui.layout_text(label, &style_small())));
 
     let mut painter = ui.painter();
-    let play_x = r.min.x + (active_progress as f32) * r.width();
     let hover_x = hover_frac.map(|hf| r.min.x + (hf as f32) * r.width());
-
-    let fade_span = (step * 2.6).max(6.0);
 
     for i in 0..bar_count {
         let frac = i as f64 / bar_count as f64;
@@ -205,8 +357,8 @@ pub fn show_waveform(
             max: vec2(bar_end, baseline_y + 1.2 + bot_h),
         };
 
-        let fill_t = if is_active_track && active_progress > 0.0001 {
-            bar_fill_opacity(bar_center_x, play_x, fade_span)
+        let fill_t = if st.initialized {
+            st.bar_fills[i].clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -228,39 +380,31 @@ pub fn show_waveform(
         } else {
             SC_ORANGE
         };
-
-        if fill_t >= 0.999 {
-            painter.fill(top_rect, Corner::Radius(1.0), played_top);
-            if style == WaveformStyle::Mirrored {
-                painter.fill(bot_rect, Corner::Radius(1.0), pal.wave_played_reflect);
-            }
-        } else if fill_t <= 0.001 {
-            painter.fill(top_rect, Corner::Radius(1.0), base_top);
-            if style == WaveformStyle::Mirrored {
-                let base_bot = if in_fwd_hover {
-                    unplayed_reflect.lerp(hover_preview_bot, hover_alpha)
-                } else {
-                    unplayed_reflect
-                };
-                painter.fill(bot_rect, Corner::Radius(1.0), base_bot);
-            }
+        let base_bot = if in_fwd_hover {
+            unplayed_reflect.lerp(hover_preview_bot, hover_alpha)
         } else {
-            // Smooth opacity overlay fade as playhead passes through this bar
-            painter.fill(top_rect, Corner::Radius(1.0), base_top);
-            painter.fill(top_rect, Corner::Radius(1.0), played_top.alpha(fill_t));
-            if style == WaveformStyle::Mirrored {
-                let base_bot = if in_fwd_hover {
-                    unplayed_reflect.lerp(hover_preview_bot, hover_alpha)
-                } else {
-                    unplayed_reflect
-                };
-                painter.fill(bot_rect, Corner::Radius(1.0), base_bot);
-                painter.fill(
-                    bot_rect,
-                    Corner::Radius(1.0),
-                    pal.wave_played_reflect.alpha(fill_t),
-                );
-            }
+            unplayed_reflect
+        };
+
+        // Single-pass perceptual interpolation (no double-draw alpha kink, zero height stretch)
+        let col_top = if fill_t >= 0.999 {
+            played_top
+        } else if fill_t <= 0.001 {
+            base_top
+        } else {
+            base_top.lerp(played_top, fill_t)
+        };
+        painter.fill(top_rect, Corner::Radius(1.0), col_top);
+
+        if style == WaveformStyle::Mirrored {
+            let col_bot = if fill_t >= 0.999 {
+                pal.wave_played_reflect
+            } else if fill_t <= 0.001 {
+                base_bot
+            } else {
+                base_bot.lerp(pal.wave_played_reflect, fill_t)
+            };
+            painter.fill(bot_rect, Corner::Radius(1.0), col_bot);
         }
     }
 
@@ -349,7 +493,7 @@ fn deterministic_wave_height(track_id: u64, idx: usize, total: usize) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::bar_fill_opacity;
+    use super::{MAX_WAVE_BARS, bar_fill_opacity, resample_bar_fills, step_bar_fill};
 
     #[test]
     fn bar_fill_opacity_glides_smoothly_across_playhead() {
@@ -361,5 +505,31 @@ mod tests {
         let right_edge = bar_fill_opacity(22.5, 20.0, 10.0);
         assert!(left_edge > 0.5 && left_edge < 1.0);
         assert!(right_edge > 0.0 && right_edge < 0.5);
+    }
+
+    #[test]
+    fn step_bar_fill_animates_gradually_instead_of_snapping() {
+        let mut fill = 0.0f32;
+        let dt = 1.0 / 60.0;
+        for _ in 0..10 {
+            let prev = fill;
+            fill = step_bar_fill(fill, 1.0, dt);
+            assert!(fill > prev && fill < 0.9, "frame fill should rise smoothly, got {fill}");
+        }
+        // After ~1.5s it should converge cleanly to 1.0
+        for _ in 0..90 {
+            fill = step_bar_fill(fill, 1.0, dt);
+        }
+        assert!((fill - 1.0).abs() < 0.01);
+
+        // Resampling preserves gradient across window resize
+        let mut src = [0.0f32; MAX_WAVE_BARS];
+        for i in 0..100 {
+            src[i] = i as f32 / 99.0;
+        }
+        let dst = resample_bar_fills(&src, 100, 200);
+        assert!((dst[0] - 0.0).abs() < 1e-3);
+        assert!((dst[100] - 0.5).abs() < 0.02);
+        assert!((dst[199] - 1.0).abs() < 1e-3);
     }
 }
