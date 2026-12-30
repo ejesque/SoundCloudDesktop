@@ -1,12 +1,13 @@
 use crate::assets::Icon as AppIcon;
 use crate::audio::PlaybackStatus;
 use crate::i18n::{format_count, format_duration_ms, format_relative_time};
-use crate::models::{Comment, Track};
+use crate::models::{Comment, Playlist, Track};
 use crate::ui::actions::AppAction;
 use crate::ui::components::{
     SharedUiContext, action_button, clickable_text, paint_artwork_with_offset,
-    paint_lock_circle_btn, paint_play_circle_btn, paint_verified_badge, show_compact_track_row,
-    static_text, subtle_icon_action, text_field, track_unavailable_reason,
+    paint_lock_circle_btn, paint_play_circle_btn, paint_verified_badge, show_compact_playlist_row,
+    show_compact_track_row, show_square_playlist_card, static_text, subtle_icon_action, text_field,
+    track_unavailable_reason,
 };
 use crate::ui::theme::{
     SC_DANGER, SC_ORANGE, glass_card_material, hairline_divider, paint_gradient_hero, rgb8, rgba8,
@@ -16,13 +17,29 @@ use crate::ui::waveform::show_waveform;
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrackSubView {
+    #[default]
+    Overview,
+    InPlaylists,
+    InAlbums,
+    RelatedTracks,
+}
+
 #[derive(Default)]
 pub struct TrackDetailState {
     pub track_id: u64,
     pub track: Option<Track>,
     pub loading: bool,
+    pub subview: TrackSubView,
     pub comments: Vec<Comment>,
     pub related: Vec<Track>,
+    pub playlists: Vec<Playlist>,
+    pub playlists_next_href: Option<String>,
+    pub loading_more_playlists: bool,
+    pub albums: Vec<Playlist>,
+    pub albums_next_href: Option<String>,
+    pub loading_more_albums: bool,
     pub comment_draft: String,
     pub posting_comment: bool,
 }
@@ -431,7 +448,14 @@ pub fn show_track_detail_view(
     hairline_divider(ui, ctx.pal);
     ui.space(18.0);
 
-    // Two-column editorial layout: Left (Description + Comments) | Right (Related tracks)
+    // Full subviews ("In playlists", "In albums", "Related tracks") — mirrors official
+    // soundcloud.com/<artist>/<track>/sets, /albums, and /recommended pages.
+    if state.subview != TrackSubView::Overview {
+        show_track_subview(ui, state, hero_w, ctx, actions);
+        return;
+    }
+
+    // Two-column editorial layout: Left (Description + Comments) | Right (Related, In albums, In playlists)
     let col_left_w = (hero_w * 0.58).max(320.0);
     let col_right_w = (hero_w - col_left_w - 28.0).max(260.0);
 
@@ -572,18 +596,288 @@ pub fn show_track_detail_view(
             }
         } else {
             ui.spacing = 6.0;
-            static_text(
+
+            // 1. Related tracks (official sidebar top section — 3 preview rows + "View all")
+            if show_sidebar_section_header(
                 ui,
+                "sb_rel_hdr",
+                col_right_w,
                 ctx.i18n.t("Похожие треки", "Related tracks"),
-                style_heading(),
-                ctx.pal.text_primary,
-            );
+                state.related.len() > 3,
+                ctx,
+            ) {
+                state.subview = TrackSubView::RelatedTracks;
+            }
             hairline_divider(ui, ctx.pal);
-            if state.related.is_empty() && !state.loading {
+            if state.related.is_empty() {
+                if state.loading {
+                    ui.space(6.0);
+                    ui.horizontal_centered(|ui| {
+                        ui.spinner();
+                    });
+                } else {
+                    static_text(
+                        ui,
+                        ctx.i18n.t("Нет похожих треков", "No related tracks"),
+                        style_small(),
+                        ctx.pal.text_muted,
+                    );
+                }
+            } else {
+                let rel_q = state.related.clone();
+                for tr in state.related.iter().take(3) {
+                    show_compact_track_row(ui, None, tr, ctx, Some(rel_q.clone()), actions);
+                }
+            }
+
+            // 2. In albums (official sidebar middle section — only shown when track belongs to albums)
+            if !state.albums.is_empty() {
+                ui.space(18.0);
+                if show_sidebar_section_header(
+                    ui,
+                    "sb_alb_hdr",
+                    col_right_w,
+                    ctx.i18n.t("В альбомах", "In albums"),
+                    state.albums.len() > 3 || state.albums_next_href.is_some(),
+                    ctx,
+                ) {
+                    state.subview = TrackSubView::InAlbums;
+                }
+                hairline_divider(ui, ctx.pal);
+                for album in state.albums.iter().take(3) {
+                    show_compact_playlist_row(ui, album, ctx, actions);
+                }
+            }
+
+            // 3. In playlists (official sidebar section — up to 5 preview rows + "View all")
+            ui.space(18.0);
+            if show_sidebar_section_header(
+                ui,
+                "sb_pl_hdr",
+                col_right_w,
+                ctx.i18n.t("В плейлистах", "In playlists"),
+                !state.playlists.is_empty(),
+                ctx,
+            ) {
+                state.subview = TrackSubView::InPlaylists;
+            }
+            hairline_divider(ui, ctx.pal);
+            if state.playlists.is_empty() {
+                if state.loading {
+                    ui.space(6.0);
+                    ui.horizontal_centered(|ui| {
+                        ui.spinner();
+                    });
+                } else {
+                    static_text(
+                        ui,
+                        ctx.i18n.t(
+                            "Пока не добавлен в публичные плейлисты",
+                            "Not in any public playlists yet",
+                        ),
+                        style_small(),
+                        ctx.pal.text_muted,
+                    );
+                }
+            } else {
+                for pl in state.playlists.iter().take(5) {
+                    show_compact_playlist_row(ui, pl, ctx, actions);
+                }
+            }
+        }
+    });
+}
+
+fn show_sidebar_section_header(
+    ui: &mut Ui,
+    id_salt: &str,
+    width: f32,
+    title: &str,
+    show_view_all: bool,
+    ctx: &SharedUiContext<'_>,
+) -> bool {
+    let mut clicked_view_all = false;
+    let hdr_r = ui.allocate(vec2(width, 24.0));
+    ui.row_in_rect(id_salt, hdr_r, |ui| {
+        static_text(ui, title, style_heading(), ctx.pal.text_primary);
+        ui.spacer();
+        if show_view_all
+            && clickable_text(
+                ui,
+                ctx.i18n.t("Смотреть все", "View all"),
+                style_small(),
+                ctx.pal.text_muted,
+                Some(ctx.pal.text_primary),
+                true,
+            )
+            .clicked
+        {
+            clicked_view_all = true;
+        }
+    });
+    clicked_view_all
+}
+
+fn show_track_subview(
+    ui: &mut Ui,
+    state: &mut TrackDetailState,
+    width: f32,
+    ctx: &mut SharedUiContext<'_>,
+    actions: &mut Vec<AppAction>,
+) {
+    let (heading, count_label) = match state.subview {
+        TrackSubView::InPlaylists => {
+            let plus = if state.playlists_next_href.is_some() {
+                "+"
+            } else {
+                ""
+            };
+            (
+                ctx.i18n.t("В плейлистах", "In playlists"),
+                format!("{}{}", state.playlists.len(), plus),
+            )
+        }
+        TrackSubView::InAlbums => {
+            let plus = if state.albums_next_href.is_some() {
+                "+"
+            } else {
+                ""
+            };
+            (
+                ctx.i18n.t("В альбомах", "In albums"),
+                format!("{}{}", state.albums.len(), plus),
+            )
+        }
+        TrackSubView::RelatedTracks => (
+            ctx.i18n.t("Похожие треки", "Related tracks"),
+            state.related.len().to_string(),
+        ),
+        TrackSubView::Overview => return,
+    };
+
+    let hdr_r = ui.allocate(vec2(width, 36.0));
+    ui.row_in_rect("track_subview_hdr", hdr_r, |ui| {
+        ui.spacing = 14.0;
+        if action_button(
+            ui,
+            ctx.assets,
+            ctx.i18n.t("К треку", "Back to track"),
+            Some(AppIcon::ArrowLeft),
+            false,
+            false,
+            true,
+            ctx.pal,
+        )
+        .clicked
+        {
+            state.subview = TrackSubView::Overview;
+        }
+        static_text(
+            ui,
+            &format!("{heading} ({count_label})"),
+            style_heading(),
+            ctx.pal.text_primary,
+        );
+    });
+
+    ui.space(16.0);
+
+    match state.subview {
+        TrackSubView::InPlaylists => {
+            if state.playlists.is_empty() {
+                static_text(
+                    ui,
+                    ctx.i18n.t(
+                        "Пока не добавлен в публичные плейлисты",
+                        "Not in any public playlists yet",
+                    ),
+                    style_body(),
+                    ctx.pal.text_muted,
+                );
+            } else {
+                let cols = ((width / 190.0) as usize).clamp(2, 6);
+                for chunk in state.playlists.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing = 18.0;
+                        for pl in chunk {
+                            show_square_playlist_card(ui, pl, ctx, actions);
+                        }
+                    });
+                    ui.space(18.0);
+                }
+
+                if state.playlists_next_href.is_some() {
+                    ui.space(6.0);
+                    ui.horizontal_centered(|ui| {
+                        if state.loading_more_playlists {
+                            ui.spinner();
+                        } else if action_button(
+                            ui,
+                            ctx.assets,
+                            ctx.i18n.t("Загрузить ещё", "Load more"),
+                            None,
+                            false,
+                            false,
+                            true,
+                            ctx.pal,
+                        )
+                        .clicked
+                        {
+                            actions.push(AppAction::LoadMoreTrackPlaylists);
+                        }
+                    });
+                }
+            }
+        }
+        TrackSubView::InAlbums => {
+            if state.albums.is_empty() {
+                static_text(
+                    ui,
+                    ctx.i18n.t("Нет альбомов", "Not in any albums"),
+                    style_body(),
+                    ctx.pal.text_muted,
+                );
+            } else {
+                let cols = ((width / 190.0) as usize).clamp(2, 6);
+                for chunk in state.albums.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing = 18.0;
+                        for alb in chunk {
+                            show_square_playlist_card(ui, alb, ctx, actions);
+                        }
+                    });
+                    ui.space(18.0);
+                }
+
+                if state.albums_next_href.is_some() {
+                    ui.space(6.0);
+                    ui.horizontal_centered(|ui| {
+                        if state.loading_more_albums {
+                            ui.spinner();
+                        } else if action_button(
+                            ui,
+                            ctx.assets,
+                            ctx.i18n.t("Загрузить ещё", "Load more"),
+                            None,
+                            false,
+                            false,
+                            true,
+                            ctx.pal,
+                        )
+                        .clicked
+                        {
+                            actions.push(AppAction::LoadMoreTrackAlbums);
+                        }
+                    });
+                }
+            }
+        }
+        TrackSubView::RelatedTracks => {
+            if state.related.is_empty() {
                 static_text(
                     ui,
                     ctx.i18n.t("Нет похожих треков", "No related tracks"),
-                    style_small(),
+                    style_body(),
                     ctx.pal.text_muted,
                 );
             } else {
@@ -593,5 +887,6 @@ pub fn show_track_detail_view(
                 }
             }
         }
-    });
+        TrackSubView::Overview => {}
+    }
 }

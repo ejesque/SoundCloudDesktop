@@ -40,7 +40,7 @@ use crate::ui::views::profile::{
 use crate::ui::views::queue_drawer::show_queue_drawer;
 use crate::ui::views::search::{SearchState, show_search_view};
 use crate::ui::views::settings::{SettingsState, show_settings_view};
-use crate::ui::views::track_detail::{TrackDetailState, show_track_detail_view};
+use crate::ui::views::track_detail::{TrackDetailState, TrackSubView, show_track_detail_view};
 use crate::updater::{self, UpdateState};
 use crate::vpn::{VlessSubscriptionInfo, VpnStatus, XrayManager, fetch_vless_subscription};
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -96,6 +96,20 @@ enum AsyncEvent {
         track: Option<Track>,
         comments: Vec<Comment>,
         related: Vec<Track>,
+        playlists: Vec<Playlist>,
+        playlists_next_href: Option<String>,
+        albums: Vec<Playlist>,
+        albums_next_href: Option<String>,
+    },
+    TrackPlaylistsMoreLoaded {
+        track_id: u64,
+        playlists: Vec<Playlist>,
+        next_href: Option<String>,
+    },
+    TrackAlbumsMoreLoaded {
+        track_id: u64,
+        albums: Vec<Playlist>,
+        next_href: Option<String>,
     },
     CommentPosted {
         track_id: u64,
@@ -979,6 +993,10 @@ impl SoundCloudApp {
                     track,
                     comments,
                     related,
+                    playlists,
+                    playlists_next_href,
+                    albums,
+                    albums_next_href,
                 } => {
                     if self.track_detail.track_id == track_id {
                         self.track_detail.loading = false;
@@ -987,6 +1005,36 @@ impl SoundCloudApp {
                         }
                         self.track_detail.comments = comments;
                         self.track_detail.related = related;
+                        self.track_detail.playlists.clear();
+                        append_unique_playlists(&mut self.track_detail.playlists, playlists);
+                        self.track_detail.playlists_next_href = playlists_next_href;
+                        self.track_detail.loading_more_playlists = false;
+                        self.track_detail.albums.clear();
+                        append_unique_playlists(&mut self.track_detail.albums, albums);
+                        self.track_detail.albums_next_href = albums_next_href;
+                        self.track_detail.loading_more_albums = false;
+                    }
+                }
+                AsyncEvent::TrackPlaylistsMoreLoaded {
+                    track_id,
+                    playlists,
+                    next_href,
+                } => {
+                    if self.track_detail.track_id == track_id {
+                        self.track_detail.loading_more_playlists = false;
+                        append_unique_playlists(&mut self.track_detail.playlists, playlists);
+                        self.track_detail.playlists_next_href = next_href;
+                    }
+                }
+                AsyncEvent::TrackAlbumsMoreLoaded {
+                    track_id,
+                    albums,
+                    next_href,
+                } => {
+                    if self.track_detail.track_id == track_id {
+                        self.track_detail.loading_more_albums = false;
+                        append_unique_playlists(&mut self.track_detail.albums, albums);
+                        self.track_detail.albums_next_href = next_href;
                     }
                 }
                 AsyncEvent::CommentPosted { track_id, result } => {
@@ -1279,7 +1327,11 @@ impl SoundCloudApp {
                     self.on_route_entered(&target);
                 }
                 AppAction::NavigateBack => {
-                    if let Some(prev) = self.route_history.pop() {
+                    if matches!(self.route, Route::TrackDetail(_))
+                        && self.track_detail.subview != TrackSubView::Overview
+                    {
+                        self.track_detail.subview = TrackSubView::Overview;
+                    } else if let Some(prev) = self.route_history.pop() {
                         self.set_route(prev.clone(), false);
                         self.on_route_entered(&prev);
                     }
@@ -1831,6 +1883,60 @@ impl SoundCloudApp {
                     if let Some(next) = self.feed.next_href.clone() {
                         if !self.feed.loading {
                             self.spawn_load_feed(Some(next));
+                        }
+                    }
+                }
+                AppAction::LoadMoreTrackPlaylists => {
+                    if let Some(next) = self.track_detail.playlists_next_href.clone() {
+                        if !self.track_detail.loading_more_playlists {
+                            let tid = self.track_detail.track_id;
+                            self.track_detail.loading_more_playlists = true;
+                            let client = self.client.clone();
+                            let tx = self.tx.clone();
+                            let waker = self.waker.clone();
+                            self.rt.spawn(async move {
+                                let res = client.get_track_playlists(tid, 20, Some(&next)).await;
+                                let (playlists, next_href) = match res {
+                                    Ok(c) => (
+                                        c.collection,
+                                        c.next_href.filter(|h| !h.trim().is_empty()),
+                                    ),
+                                    Err(_) => (Vec::new(), None),
+                                };
+                                let _ = tx.send(AsyncEvent::TrackPlaylistsMoreLoaded {
+                                    track_id: tid,
+                                    playlists,
+                                    next_href,
+                                });
+                                Self::wake(&waker);
+                            });
+                        }
+                    }
+                }
+                AppAction::LoadMoreTrackAlbums => {
+                    if let Some(next) = self.track_detail.albums_next_href.clone() {
+                        if !self.track_detail.loading_more_albums {
+                            let tid = self.track_detail.track_id;
+                            self.track_detail.loading_more_albums = true;
+                            let client = self.client.clone();
+                            let tx = self.tx.clone();
+                            let waker = self.waker.clone();
+                            self.rt.spawn(async move {
+                                let res = client.get_track_albums(tid, 12, Some(&next)).await;
+                                let (albums, next_href) = match res {
+                                    Ok(c) => (
+                                        c.collection,
+                                        c.next_href.filter(|h| !h.trim().is_empty()),
+                                    ),
+                                    Err(_) => (Vec::new(), None),
+                                };
+                                let _ = tx.send(AsyncEvent::TrackAlbumsMoreLoaded {
+                                    track_id: tid,
+                                    albums,
+                                    next_href,
+                                });
+                                Self::wake(&waker);
+                            });
                         }
                     }
                 }
@@ -2920,16 +3026,30 @@ impl SoundCloudApp {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.rt.spawn(async move {
-            let (tr_r, cmts_r, rel_r) = tokio::join!(
+            let (tr_r, cmts_r, rel_r, pl_r, alb_r) = tokio::join!(
                 client.get_track(track_id),
                 client.get_track_comments(track_id, None),
                 client.get_related_tracks(track_id, 12),
+                client.get_track_playlists(track_id, 20, None),
+                client.get_track_albums(track_id, 10, None),
             );
+            let (playlists, playlists_next_href) = match pl_r {
+                Ok(c) => (c.collection, c.next_href.filter(|h| !h.trim().is_empty())),
+                Err(_) => (Vec::new(), None),
+            };
+            let (albums, albums_next_href) = match alb_r {
+                Ok(c) => (c.collection, c.next_href.filter(|h| !h.trim().is_empty())),
+                Err(_) => (Vec::new(), None),
+            };
             let _ = tx.send(AsyncEvent::TrackDetailLoaded {
                 track_id,
                 track: tr_r.ok(),
                 comments: cmts_r.map(|c| c.collection).unwrap_or_default(),
                 related: rel_r.map(|c| c.collection).unwrap_or_default(),
+                playlists,
+                playlists_next_href,
+                albums,
+                albums_next_href,
             });
             Self::wake(&waker);
         });
@@ -4216,7 +4336,11 @@ impl rust_glass::App for SoundCloudApp {
         let focused = ctx.is_window_focused();
         let needs_spinner = snap.status == PlaybackStatus::Loading
             || self.loading_playlist_key.is_some()
-            || matches!(self.update_state, UpdateState::Downloading { .. });
+            || matches!(self.update_state, UpdateState::Downloading { .. })
+            || (matches!(self.route, Route::TrackDetail(_))
+                && (self.track_detail.loading
+                    || self.track_detail.loading_more_playlists
+                    || self.track_detail.loading_more_albums));
         let has_live_waveform = matches!(
             self.route,
             Route::Feed | Route::Search | Route::TrackDetail(_) | Route::Profile(_, _)
@@ -4285,5 +4409,48 @@ mod tests {
             &Route::Home,
             &Route::Library(LibraryTab::Overview)
         ));
+    }
+
+    #[test]
+    fn append_unique_playlists_preserves_order_and_deduplicates_by_id() {
+        let mut dst = vec![
+            crate::models::Playlist {
+                id: 10,
+                title: "First".into(),
+                ..Default::default()
+            },
+            crate::models::Playlist {
+                id: 20,
+                title: "Second".into(),
+                ..Default::default()
+            },
+        ];
+        let incoming = vec![
+            crate::models::Playlist {
+                id: 20,
+                title: "Second dup".into(),
+                ..Default::default()
+            },
+            crate::models::Playlist {
+                id: 30,
+                title: "Third".into(),
+                ..Default::default()
+            },
+        ];
+        super::append_unique_playlists(&mut dst, incoming);
+        let ids: Vec<u64> = dst.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![10, 20, 30]);
+    }
+}
+
+fn append_unique_playlists(dst: &mut Vec<Playlist>, incoming: Vec<Playlist>) {
+    let mut seen: HashSet<String> = dst.iter().map(playlist_active_key).collect();
+    for pl in incoming {
+        if pl.id == 0 && pl.effective_urn().is_none() {
+            continue;
+        }
+        if seen.insert(playlist_active_key(&pl)) {
+            dst.push(pl);
+        }
     }
 }

@@ -457,6 +457,55 @@ impl SoundCloudClient {
         .await
     }
 
+    /// Official SoundCloud "In playlists" endpoint (`tracks/:trackId/playlists_without_albums`)
+    /// with `next_href` pagination and automatic fallback to `tracks/:trackId/playlists`.
+    pub async fn get_track_playlists(
+        &self,
+        track_id: u64,
+        limit: usize,
+        next_href: Option<&str>,
+    ) -> Result<CollectionResponse<Playlist>> {
+        if let Some(next) = next_href {
+            return self.api_get_json(next, &[]).await;
+        }
+        let primary = track_playlists_path(track_id, false);
+        let params = [
+            ("limit", limit.clamp(1, 50).to_string()),
+            ("linked_partitioning", "1".to_string()),
+        ];
+        match self.api_get_json::<CollectionResponse<Playlist>>(&primary, &params).await {
+            Ok(resp) => Ok(resp),
+            Err(first_err) => {
+                let fallback = format!("/tracks/{}/playlists", track_id);
+                self.api_get_json::<CollectionResponse<Playlist>>(&fallback, &params)
+                    .await
+                    .map_err(|_| first_err)
+            }
+        }
+    }
+
+    /// Official SoundCloud "In albums" endpoint (`tracks/:trackId/albums`)
+    /// with `next_href` pagination.
+    pub async fn get_track_albums(
+        &self,
+        track_id: u64,
+        limit: usize,
+        next_href: Option<&str>,
+    ) -> Result<CollectionResponse<Playlist>> {
+        if let Some(next) = next_href {
+            return self.api_get_json(next, &[]).await;
+        }
+        let path = track_playlists_path(track_id, true);
+        self.api_get_json(
+            &path,
+            &[
+                ("limit", limit.clamp(1, 50).to_string()),
+                ("linked_partitioning", "1".to_string()),
+            ],
+        )
+        .await
+    }
+
     pub async fn get_waveform(&self, waveform_url: &str) -> Result<WaveformData> {
         let resp = self.http().get(waveform_url).send().await?.error_for_status()?;
         Ok(resp.json().await?)
@@ -1446,5 +1495,22 @@ mod tests {
         let pause_json = serde_json::to_value(&pause_ev).unwrap();
         assert!(pause_json["events"][0]["payload"].get("track_authorization").is_none());
         assert_eq!(pause_json["events"][0]["payload"]["pause_reason"], "pause");
+    }
+
+    #[test]
+    fn track_playlists_and_albums_paths_match_official_v2_endpoints() {
+        assert_eq!(
+            track_playlists_path(123456, false),
+            "/tracks/123456/playlists_without_albums"
+        );
+        assert_eq!(track_playlists_path(123456, true), "/tracks/123456/albums");
+    }
+}
+
+pub(crate) fn track_playlists_path(track_id: u64, albums_only: bool) -> String {
+    if albums_only {
+        format!("/tracks/{}/albums", track_id)
+    } else {
+        format!("/tracks/{}/playlists_without_albums", track_id)
     }
 }

@@ -1482,6 +1482,191 @@ pub fn show_compact_track_row(
     });
 }
 
+/// Compact SoundCloud sidebar playlist / album row (used in Track Detail "In playlists" & "In albums"):
+/// - Clicking the orange play circle starts/toggles playlist playback immediately without navigating.
+/// - Clicking the playlist title or artwork outside the play circle opens Playlist Detail.
+/// - Clicking the creator name opens their profile.
+pub fn show_compact_playlist_row(
+    ui: &mut Ui,
+    playlist: &Playlist,
+    ctx: &mut SharedUiContext<'_>,
+    actions: &mut Vec<AppAction>,
+) {
+    let pl_key = playlist_active_key(playlist);
+    let is_active_pl = ctx.active_playlist_key == Some(pl_key.as_str());
+    let is_loading_pl = ctx.loading_playlist_key == Some(pl_key.as_str())
+        || (is_active_pl && *ctx.playback_status == PlaybackStatus::Loading);
+    let is_playing_pl = is_active_pl && *ctx.playback_status == PlaybackStatus::Playing;
+
+    let row_w = ui.available_width().max(200.0);
+    let row_rect = ui.allocate(vec2(row_w, 56.0));
+    let row_id = ui.make_id(("compact_pl", &pl_key));
+    let row_hovered = ui
+        .ctx
+        .input
+        .pointer
+        .map(|pt| row_rect.contains(pt))
+        .unwrap_or(false);
+    let row_hov = ui
+        .ctx
+        .animate_bool(row_id.with("rhov"), row_hovered, Tuning::SNAP);
+
+    if is_active_pl {
+        ui.painter()
+            .fill(row_rect, 10.0, SC_ORANGE.alpha(0.14));
+    } else if row_hov > 0.02 {
+        ui.painter().fill(
+            row_rect,
+            10.0,
+            if ctx.pal.is_dark {
+                Color::white(0.05 * row_hov)
+            } else {
+                Color::black(0.04 * row_hov)
+            },
+        );
+    }
+
+    let inner = row_rect.shrink2(vec2(8.0, 6.0));
+    ui.row_in_rect(row_id, inner, |ui| {
+        ui.spacing = 10.0;
+
+        let art_url = playlist.artwork_200();
+        let (art_rect, art_resp) = paint_artwork_with_offset(
+            ui,
+            ctx.images,
+            art_url.as_deref(),
+            Vec2::splat(44.0),
+            7.0,
+            ctx.pal,
+            Vec2::ZERO,
+            1.0,
+        );
+        let hov = ui.ctx.animate_bool(
+            art_resp.id.with("phov"),
+            art_resp.hovered || row_hovered || is_active_pl || is_loading_pl,
+            Tuning::SNAP,
+        );
+        let play_center = art_rect.center();
+        let play_radius = 10.5 + hov * 3.0;
+        let pointer_on_play_btn = art_resp.hovered
+            && ui
+                .ctx
+                .input
+                .pointer
+                .map(|pt| (pt - play_center).length() <= play_radius)
+                .unwrap_or(false);
+
+        if hov > 0.02 {
+            ui.painter().fill(art_rect, 7.0, Color::black(0.42 * hov));
+            paint_play_circle_btn(
+                ui,
+                ctx.assets,
+                play_center,
+                play_radius + if pointer_on_play_btn { 1.0 } else { 0.0 },
+                is_playing_pl,
+                is_loading_pl,
+                pointer_on_play_btn,
+            );
+        }
+        if art_resp.clicked {
+            let clicked_play = art_resp
+                .pointer
+                .or(ui.ctx.input.pointer)
+                .map(|pt| (pt - play_center).length() <= play_radius)
+                .unwrap_or(false);
+            if clicked_play {
+                if is_active_pl {
+                    actions.push(AppAction::TogglePlayPause);
+                } else {
+                    actions.push(AppAction::PlayPlaylistImmediately(playlist.clone()));
+                }
+            } else {
+                actions.push(AppAction::OpenPlaylist(playlist.clone()));
+            }
+        }
+
+        let likes = playlist.likes_count.unwrap_or(0);
+        let right_stat_w = if likes > 0 { 66.0 } else { 58.0 };
+        let text_w = (inner.width() - 44.0 - 10.0 - right_stat_w - 8.0).max(80.0);
+
+        ui.vertical(text_w, |ui| {
+            ui.spacing = 2.0;
+
+            if clickable_text(
+                ui,
+                playlist.display_title(),
+                style_body_bold().truncate(text_w),
+                if is_active_pl {
+                    SC_ORANGE
+                } else {
+                    ctx.pal.text_primary
+                },
+                Some(SC_ORANGE_HOVER),
+                false,
+            )
+            .clicked
+            {
+                actions.push(AppAction::OpenPlaylist(playlist.clone()));
+            }
+
+            let meta_r = ui.allocate(vec2(text_w, 17.0));
+            ui.row_in_rect(row_id.with("meta"), meta_r, |ui| {
+                ui.spacing = 5.0;
+                let creator_max_w = if playlist.count() > 0 {
+                    (text_w * 0.62).max(52.0)
+                } else {
+                    text_w
+                };
+                if clickable_text(
+                    ui,
+                    playlist.creator_name(),
+                    style_small().truncate(creator_max_w),
+                    ctx.pal.text_secondary,
+                    Some(ctx.pal.text_primary),
+                    true,
+                )
+                .clicked
+                {
+                    if let Some(ref u) = playlist.user {
+                        actions.push(AppAction::OpenUser(u.clone()));
+                    }
+                }
+                if playlist.count() > 0 {
+                    static_text(
+                        ui,
+                        &format!(
+                            "· {} {}",
+                            playlist.count(),
+                            ctx.i18n.t("тр.", "tracks")
+                        ),
+                        style_small().truncate((text_w - creator_max_w - 6.0).max(36.0)),
+                        ctx.pal.text_muted,
+                    );
+                }
+            });
+        });
+
+        ui.spacer();
+
+        if likes > 0 {
+            let hr = ui.allocate(Vec2::splat(12.0));
+            ctx.assets
+                .paint_icon(ui, hr, AppIcon::Heart, ctx.pal.text_muted);
+            static_text(ui, &format_count(likes), style_small(), ctx.pal.text_muted);
+        } else if let Some(reposts) = playlist.reposts_count.filter(|&c| c > 0) {
+            let rr = ui.allocate(Vec2::splat(12.0));
+            ctx.assets
+                .paint_icon(ui, rr, AppIcon::REPOST, ctx.pal.text_muted);
+            static_text(
+                ui,
+                &format_count(reposts),
+                style_small(),
+                ctx.pal.text_muted,
+            );
+        }
+    });
+}
+
 /// Square track tile with smooth hover lift, shadow bloom, smooth play/lock overlay, and DRM state.
 pub fn show_square_track_card(
     ui: &mut Ui,

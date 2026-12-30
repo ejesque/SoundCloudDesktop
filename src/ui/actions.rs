@@ -120,6 +120,8 @@ pub enum AppAction {
     ClearSearchHistory,
     LoadMoreSearch,
     LoadMoreFeed,
+    LoadMoreTrackPlaylists,
+    LoadMoreTrackAlbums,
     RefreshHome,
     RefreshFeed,
     RefreshLibrary,
