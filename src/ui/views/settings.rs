@@ -1,4 +1,5 @@
 use crate::assets::{Assets, Icon as AppIcon};
+use crate::broadcast::BroadcastStatus;
 use crate::config::{
     AppConfig, AudioQuality, EQ_BAND_COUNT, EQ_BAND_LABELS, EqualizerPreset, Language, ThemeMode,
     WaveformStyle,
@@ -71,14 +72,16 @@ pub struct SettingsState {
     pub edit_vpn_title: String,
     pub edit_vpn_url: String,
     pub edit_vpn_raw: String,
+    pub broadcast_port_input: String,
     pub xray_version: Option<String>,
 }
 
 impl SettingsState {
-    pub fn new() -> Self {
+    pub fn new(broadcast_port: u16) -> Self {
         Self {
             active_tab: SettingsTab::Account,
             tab_fade: 1.0,
+            broadcast_port_input: broadcast_port.to_string(),
             xray_version: XrayManager::xray_version(),
             ..Default::default()
         }
@@ -98,6 +101,7 @@ pub fn show_settings_view(
     me: Option<&User>,
     active_client_id: &str,
     discord_status: &DiscordRpcStatus,
+    broadcast_status: &BroadcastStatus,
     update_state: &UpdateState,
     pal: &SoundCloudPalette,
     i18n: I18n,
@@ -1774,6 +1778,213 @@ pub fn show_settings_view(
         if rpc_changed {
             config.save();
             actions.push(AppAction::UpdateDiscordConfig);
+        }
+
+        section_spacer(ui, pal);
+
+        // =====================================================================
+        // 5. Local Broadcast API & Live Audio Stream (127.0.0.1 — Game Radio / Mods / OBS)
+        // =====================================================================
+        let bc_hdr_r = ui.allocate(vec2(col_w, 28.0));
+        ui.row_in_rect("broadcast_hdr_row", bc_hdr_r, |ui| {
+            static_text(
+                ui,
+                i18n.t(
+                    "Локальная трансляция (API и аудиопоток)",
+                    "Local Broadcast (API & Audio Stream)",
+                ),
+                style_heading(),
+                pal.text_primary,
+            );
+            ui.spacer();
+            let (st_txt, st_col) = match broadcast_status {
+                BroadcastStatus::Running {
+                    port,
+                    sample_rate,
+                    listeners,
+                } => {
+                    let khz = *sample_rate as f32 / 1000.0;
+                    let txt = if *listeners > 0 {
+                        format!(
+                            "127.0.0.1:{port} · {khz:.1} kHz · {listeners} {}",
+                            i18n.t("подкл.", "live")
+                        )
+                    } else {
+                        format!("127.0.0.1:{port} · {khz:.1} kHz")
+                    };
+                    (txt, SC_SUCCESS)
+                }
+                BroadcastStatus::Disabled => (
+                    i18n.t("Выключено", "Disabled").to_string(),
+                    pal.text_muted,
+                ),
+                BroadcastStatus::Error(_) => (
+                    i18n.t("Ошибка порта", "Port error").to_string(),
+                    SC_DANGER,
+                ),
+            };
+            static_text(ui, &st_txt, style_small_bold(), st_col);
+        });
+        if let BroadcastStatus::Error(err_msg) = broadcast_status {
+            static_text(ui, err_msg, style_small().wrap(col_w), SC_DANGER);
+        }
+        static_text(
+            ui,
+            i18n.t(
+                "Отдаёт метаданные трека (JSON/SSE) и живой стерео-аудиопоток (WAV/PCM) другим локальным процессам — например, для кастомной радиостанции в играх или оверлеев. Аудио идёт в полной громкости даже при включённом Mute (M).",
+                "Exposes current track metadata (JSON/SSE) and a live stereo audio stream (WAV/PCM) to local processes — e.g. custom in-game radio stations or overlays. Streams at full volume even when locally muted (M).",
+            ),
+            style_small().wrap(col_w),
+            pal.text_secondary,
+        );
+        ui.space(8.0);
+
+        let mut bc_changed = false;
+        ui.vertical(col_w.min(540.0), |ui| {
+            ui.spacing = 6.0;
+            bc_changed |= ui
+                .add(
+                    Toggle::new(&mut config.local_broadcast.enabled)
+                        .label(i18n.t(
+                            "Включить локальную трансляцию (только 127.0.0.1)",
+                            "Enable local broadcast server (127.0.0.1 only)",
+                        ))
+                        .tint(SC_ORANGE)
+                        .scale(0.90),
+                )
+                .changed;
+
+            let prev_en = ui.enabled;
+            ui.enabled = config.local_broadcast.enabled;
+            bc_changed |= ui
+                .add(
+                    Toggle::new(&mut config.local_broadcast.allow_control)
+                        .label(i18n.t(
+                            "Разрешить управление воспроизведением (POST /control)",
+                            "Allow playback control from local apps (POST /control)",
+                        ))
+                        .tint(SC_ORANGE)
+                        .scale(0.84),
+                )
+                .changed;
+            ui.enabled = prev_en;
+        });
+
+        ui.space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing = 10.0;
+            static_text(ui, i18n.t("Порт", "Port"), style_small(), pal.text_secondary);
+            if state.broadcast_port_input.is_empty() {
+                state.broadcast_port_input = config.local_broadcast.port.to_string();
+            }
+            let port_resp = text_field(
+                ui,
+                &mut state.broadcast_port_input,
+                "18765",
+                110.0,
+                false,
+                i18n,
+                any_text_focused,
+            );
+            let parsed_port = state
+                .broadcast_port_input
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p >= 1024);
+            let can_apply = parsed_port
+                .map(|p| p != config.local_broadcast.port)
+                .unwrap_or(false);
+            let enter_apply = port_resp.focused && ui.ctx.input.key_once(Key::Enter) && can_apply;
+            if enter_apply
+                || action_button(
+                    ui,
+                    assets,
+                    i18n.t("Применить", "Apply"),
+                    None,
+                    false,
+                    false,
+                    can_apply,
+                    pal,
+                )
+                .clicked
+            {
+                if let Some(p) = parsed_port {
+                    config.local_broadcast.port = p;
+                    state.broadcast_port_input = p.to_string();
+                    bc_changed = true;
+                }
+            }
+            if parsed_port.is_none() {
+                static_text(
+                    ui,
+                    i18n.t("Порт 1024–65535", "Port 1024–65535"),
+                    style_small(),
+                    SC_DANGER,
+                );
+            }
+        });
+
+        if bc_changed {
+            config.save();
+            actions.push(AppAction::UpdateLocalBroadcastConfig);
+        }
+
+        if config.local_broadcast.enabled {
+            ui.space(10.0);
+            let active_port = match broadcast_status {
+                BroadcastStatus::Running { port, .. } => *port,
+                _ => config.local_broadcast.port,
+            };
+            ui.glass_panel(glass_card_material(pal.is_dark), |ui| {
+                ui.spacing = 6.0;
+                let card_w = ui.available_width();
+                let endpoints: [(&str, String); 4] = [
+                    (
+                        i18n.t("Трек (JSON)", "Metadata (JSON)"),
+                        format!("http://127.0.0.1:{active_port}/now-playing"),
+                    ),
+                    (
+                        i18n.t("События (SSE)", "Live Events (SSE)"),
+                        format!("http://127.0.0.1:{active_port}/events"),
+                    ),
+                    (
+                        i18n.t("Аудиопоток (WAV)", "Audio Stream (WAV)"),
+                        format!("http://127.0.0.1:{active_port}/audio.wav"),
+                    ),
+                    (
+                        i18n.t("Сырой PCM (s16le)", "Raw PCM (s16le)"),
+                        format!("http://127.0.0.1:{active_port}/audio.pcm"),
+                    ),
+                ];
+                for (idx, (label, url)) in endpoints.iter().enumerate() {
+                    let row_r = ui.allocate(vec2(card_w, 26.0));
+                    ui.row_in_rect(("bc_ep_row", idx), row_r, |ui| {
+                        ui.spacing = 10.0;
+                        let lbl_r = ui.allocate(vec2(142.0, 20.0));
+                        ui.row_in_rect(("bc_ep_lbl", idx), lbl_r, |ui| {
+                            static_text(ui, label, style_small_bold(), pal.text_primary);
+                        });
+                        static_text(
+                            ui,
+                            url,
+                            style_small().truncate((card_w - 250.0).max(120.0)),
+                            pal.text_secondary,
+                        );
+                        ui.spacer();
+                        if subtle_icon_action(
+                            ui,
+                            assets,
+                            AppIcon::Copy,
+                            i18n.t("Копировать", "Copy"),
+                            false,
+                            pal,
+                        ) {
+                            actions.push(AppAction::CopyToClipboard(url.clone()));
+                        }
+                    });
+                }
+            });
         }
 
         section_spacer(ui, pal);

@@ -142,6 +142,10 @@ impl AudioEngine {
         self.shared.spectrum_bands()
     }
 
+    pub fn shared_buffer(&self) -> Arc<AudioSharedBuffer> {
+        self.shared.clone()
+    }
+
     pub fn toggle_play_pause(&self) -> bool {
         let current = self.status.read().clone();
         match current {

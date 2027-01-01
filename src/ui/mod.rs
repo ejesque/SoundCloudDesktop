@@ -11,6 +11,7 @@ use crate::api::{SoundCloudClient, generate_anonymous_id, generate_uuid_v4};
 use crate::assets::{Assets, Icon as AppIcon};
 use crate::audio::{AudioEngine, PlaybackStatus};
 use crate::auth::{AuthEvent, InAppAuthSession};
+use crate::broadcast::{BroadcastControlCommand, BroadcastStateInput, LocalBroadcastHandle};
 use crate::config::{AppConfig, Language, ThemeMode};
 use crate::discord_rpc::DiscordRpcHandle;
 use crate::i18n::{I18n, format_relative_time};
@@ -171,6 +172,11 @@ pub struct SoundCloudApp {
     client: SoundCloudClient,
     audio: AudioEngine,
     discord: DiscordRpcHandle,
+    broadcast: LocalBroadcastHandle,
+    broadcast_ctrl_rx: Receiver<BroadcastControlCommand>,
+    broadcast_waker: std::sync::Arc<parking_lot::RwLock<Option<Waker>>>,
+    last_broadcast_sync: Instant,
+    last_broadcast_sig: (Option<u64>, &'static str, bool, u64),
     vpn: XrayManager,
     assets: Assets,
     images: ImageCache,
@@ -314,6 +320,25 @@ impl SoundCloudApp {
         let audio = AudioEngine::new(client.clone(), rt.clone(), config.volume, config.muted);
         audio.set_equalizer(config.equalizer.enabled, config.equalizer.bands_db);
         let discord = DiscordRpcHandle::spawn(config.discord_rpc.clone());
+        let broadcast_waker: std::sync::Arc<parking_lot::RwLock<Option<Waker>>> =
+            std::sync::Arc::new(parking_lot::RwLock::new(None));
+        let (broadcast_ctrl_tx, broadcast_ctrl_rx) = unbounded();
+        let wake_for_broadcast = {
+            let bw = broadcast_waker.clone();
+            std::sync::Arc::new(move || {
+                if let Some(ref w) = *bw.read() {
+                    w.wake();
+                }
+            })
+        };
+        let broadcast = LocalBroadcastHandle::new(
+            rt.clone(),
+            audio.shared_buffer(),
+            config.local_broadcast.clone(),
+            broadcast_ctrl_tx,
+            wake_for_broadcast,
+        );
+        let initial_bc_port = config.local_broadcast.port;
         let images = ImageCache::new(client.clone(), rt.clone());
         let (tx, rx) = unbounded();
 
@@ -322,6 +347,11 @@ impl SoundCloudApp {
             client,
             audio,
             discord,
+            broadcast,
+            broadcast_ctrl_rx,
+            broadcast_waker,
+            last_broadcast_sync: Instant::now() - Duration::from_secs(10),
+            last_broadcast_sig: (None, "idle", false, 0),
             vpn,
             assets: Assets::new(),
             images,
@@ -357,7 +387,7 @@ impl SoundCloudApp {
             profile_tab_cache: HashMap::new(),
             profile_sidebar_cache: HashMap::new(),
             playlist_detail: PlaylistDetailState::default(),
-            settings: SettingsState::new(),
+            settings: SettingsState::new(initial_bc_port),
             notifications: Vec::new(),
             notifications_loading: false,
             update_state: UpdateState::Idle,
@@ -2301,6 +2331,14 @@ impl SoundCloudApp {
                         );
                     }
                 }
+                AppAction::UpdateLocalBroadcastConfig => {
+                    self.broadcast
+                        .apply_config(self.config.local_broadcast.clone());
+                    if self.config.local_broadcast.enabled {
+                        let snap = self.audio.snapshot();
+                        self.sync_broadcast_state(&snap, true);
+                    }
+                }
                 AppAction::UpdateEqualizer => {
                     self.audio
                         .set_equalizer(self.config.equalizer.enabled, self.config.equalizer.bands_db);
@@ -2708,6 +2746,42 @@ impl SoundCloudApp {
             self.last_discord_playing = false;
             self.discord.clear();
         }
+    }
+
+    fn sync_broadcast_state(&mut self, snap: &crate::audio::AudioSnapshot, force: bool) {
+        if !self.config.local_broadcast.enabled {
+            return;
+        }
+        let status_label = match snap.status {
+            PlaybackStatus::Idle => "idle",
+            PlaybackStatus::Loading => "loading",
+            PlaybackStatus::Playing => "playing",
+            PlaybackStatus::Paused => "paused",
+            PlaybackStatus::Unavailable { .. } => "unavailable",
+            PlaybackStatus::Error(_) => "error",
+        };
+        let cur_track = self.current_track().cloned();
+        let cur_id = cur_track.as_ref().map(|t| t.id);
+        let pos_half_sec = (snap.position_secs * 2.0).floor().max(0.0) as u64;
+        let sig = (cur_id, status_label, self.config.muted, pos_half_sec);
+        let due = self.last_broadcast_sync.elapsed() >= Duration::from_millis(500);
+        if !force && sig == self.last_broadcast_sig && !due {
+            return;
+        }
+        self.last_broadcast_sig = sig;
+        self.last_broadcast_sync = Instant::now();
+        self.broadcast.update_state(&BroadcastStateInput {
+            status_label,
+            is_playing: snap.status == PlaybackStatus::Playing,
+            position_secs: snap.position_secs,
+            duration_secs: snap.duration_secs,
+            volume: self.config.volume,
+            muted: self.config.muted,
+            audio_level: snap.audio_level,
+            bass_level: snap.bass_level,
+            beat_pulse: snap.beat_pulse,
+            track: cur_track,
+        });
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &Context, actions: &mut Vec<AppAction>) {
@@ -3338,6 +3412,7 @@ impl rust_glass::App for SoundCloudApp {
     fn setup(&mut self, ctx: &mut Context) {
         let waker = ctx.waker();
         self.waker = waker.clone();
+        *self.broadcast_waker.write() = waker.clone();
         self.images.set_waker(waker);
         self.assets.preload_core(ctx);
         apply_glass_theme(ctx, self.config.theme, self.config.smooth_animations);
@@ -3488,6 +3563,7 @@ impl rust_glass::App for SoundCloudApp {
                 self.sync_discord_rpc(is_playing, snap.position_secs, snap.duration_secs);
             }
         }
+        self.sync_broadcast_state(&snap, false);
 
         let pal = SoundCloudPalette::for_mode(self.config.theme);
         let i18n = I18n::new(self.config.language);
@@ -3519,6 +3595,23 @@ impl rust_glass::App for SoundCloudApp {
         );
 
         let mut actions: Vec<AppAction> = Vec::new();
+        while let Ok(cmd) = self.broadcast_ctrl_rx.try_recv() {
+            match cmd {
+                BroadcastControlCommand::Play => {
+                    if snap.status == PlaybackStatus::Paused {
+                        actions.push(AppAction::TogglePlayPause);
+                    }
+                }
+                BroadcastControlCommand::Pause => {
+                    if snap.status == PlaybackStatus::Playing {
+                        actions.push(AppAction::TogglePlayPause);
+                    }
+                }
+                BroadcastControlCommand::Toggle => actions.push(AppAction::TogglePlayPause),
+                BroadcastControlCommand::Next => actions.push(AppAction::NextTrack),
+                BroadcastControlCommand::Prev => actions.push(AppAction::PrevTrack),
+            }
+        }
         let mut any_text_focused = false;
 
         // 5. Main Scrollable Content Region with smooth view cross-fade + 12px slide-up transition!
@@ -3943,6 +4036,7 @@ impl rust_glass::App for SoundCloudApp {
                             Route::Settings => {
                                 let active_cid = self.client.client_id();
                                 let rpc_status = self.discord.status();
+                                let bc_status = self.broadcast.status();
                                 let vpn_status = self.vpn.status();
                                 show_settings_view(
                                     ui,
@@ -3956,6 +4050,7 @@ impl rust_glass::App for SoundCloudApp {
                                     self.me.as_ref(),
                                     &active_cid,
                                     &rpc_status,
+                                    &bc_status,
                                     &self.update_state,
                                     &pal,
                                     i18n,

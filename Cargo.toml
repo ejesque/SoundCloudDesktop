@@ -1,6 +1,6 @@
 [package]
 name = "soundcloud-rs"
-version = "0.1.28"
+version = "0.1.29"
 edition = "2024"
 description = "SoundCloudDesktop — pure-Rust SoundCloud desktop client with Liquid Glass UI, Go+ HLS/AES-128 audio engine and Discord Rich Presence"
 
@@ -10,7 +10,7 @@ rust-glass = { path = "vendor/rust-glass" }
 arboard = { version = "3", default-features = false }
 
 # Async runtime & networking (Windows SChannel native-tls + SOCKS5/HTTP proxy)
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "fs", "net", "io-util"] }
 reqwest = { version = "0.13.5", default-features = false, features = [
     "native-tls",
     "json",

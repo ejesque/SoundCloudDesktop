@@ -17,6 +17,10 @@ pub const SPECTRUM_BANDS: usize = 28;
 const SPECTRUM_FFT_SIZE: usize = 1024;
 const SPECTRUM_RING_MASK: usize = SPECTRUM_FFT_SIZE - 1;
 
+/// Lock-free stereo `s16le` circular tap capacity for Local Broadcast streaming (~1.36s at 48 kHz).
+pub const BROADCAST_RING_FRAMES: usize = 65_536;
+const BROADCAST_RING_MASK: usize = BROADCAST_RING_FRAMES - 1;
+
 struct ProducerState {
     producer: Producer<f32>,
     /// Monotonic count of f32 samples ever written into the SPSC ring buffer.
@@ -64,6 +68,10 @@ pub struct AudioSharedBuffer {
     /// Lock-free circular mono sample tap for real-time FFT spectrum visualizer (zero audio-thread allocs).
     scope_ring: Box<[AtomicU32; SPECTRUM_FFT_SIZE]>,
     scope_write_pos: AtomicUsize,
+    /// Lock-free stereo s16le circular tap for Local Broadcast audio streaming (disabled = zero overhead).
+    broadcast_enabled: AtomicBool,
+    broadcast_ring: Box<[AtomicU32]>,
+    broadcast_write_frame: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -231,6 +239,11 @@ pub struct AudioConsumer {
     beat_env: f32,
     /// Local write cursor mirrored to `shared.scope_write_pos` once per audio callback.
     local_scope_pos: usize,
+    /// Local monotonic stereo frame counter for the lock-free broadcast tap.
+    local_broadcast_frame: u64,
+    /// Last broadcast stereo sample (unity gain post-EQ) for clickless silence fade on pause/underrun.
+    last_bc_l: f32,
+    last_bc_r: f32,
 }
 
 impl AudioSharedBuffer {
@@ -271,6 +284,12 @@ impl AudioSharedBuffer {
             beat_bits: AtomicU32::new(0.0f32.to_bits()),
             scope_ring: Box::new(std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits()))),
             scope_write_pos: AtomicUsize::new(0),
+            broadcast_enabled: AtomicBool::new(false),
+            broadcast_ring: (0..BROADCAST_RING_FRAMES)
+                .map(|_| AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            broadcast_write_frame: AtomicU64::new(0),
         });
 
         let audio_consumer = AudioConsumer {
@@ -290,6 +309,9 @@ impl AudioSharedBuffer {
             bass_avg: 0.0,
             beat_env: 0.0,
             local_scope_pos: 0,
+            local_broadcast_frame: 0,
+            last_bc_l: 0.0,
+            last_bc_r: 0.0,
         };
 
         (shared, audio_consumer)
@@ -325,7 +347,53 @@ impl AudioSharedBuffer {
             beat_bits: AtomicU32::new(0.0f32.to_bits()),
             scope_ring: Box::new(std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits()))),
             scope_write_pos: AtomicUsize::new(0),
+            broadcast_enabled: AtomicBool::new(false),
+            broadcast_ring: (0..BROADCAST_RING_FRAMES)
+                .map(|_| AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            broadcast_write_frame: AtomicU64::new(0),
         }
+    }
+
+    pub fn set_broadcast_enabled(&self, enabled: bool) {
+        self.broadcast_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn broadcast_write_frame(&self) -> u64 {
+        self.broadcast_write_frame.load(Ordering::Acquire)
+    }
+
+    /// Reads newly produced stereo `pcm_s16le` frames from the lock-free broadcast tap into `out`.
+    /// Automatically catches up if the reader fell more than half a ring behind.
+    pub fn read_broadcast_pcm_s16le(
+        &self,
+        cursor: &mut u64,
+        out: &mut Vec<u8>,
+        max_frames: usize,
+    ) -> usize {
+        let head = self.broadcast_write_frame.load(Ordering::Acquire);
+        let max_lag = (BROADCAST_RING_FRAMES / 2) as u64;
+        if head > *cursor + max_lag {
+            // Consumer fell behind; jump close to live edge (~80ms buffer)
+            let live_margin = (self.output_sample_rate as u64 / 12).min(max_lag / 2);
+            *cursor = head.saturating_sub(live_margin);
+        }
+        let avail = head.saturating_sub(*cursor) as usize;
+        let to_read = avail.min(max_frames);
+        if to_read == 0 {
+            return 0;
+        }
+        out.reserve(to_read * 4);
+        let mut pos = *cursor;
+        for _ in 0..to_read {
+            let packed = self.broadcast_ring[(pos as usize) & BROADCAST_RING_MASK]
+                .load(Ordering::Relaxed);
+            out.extend_from_slice(&packed.to_le_bytes());
+            pos += 1;
+        }
+        *cursor = pos;
+        to_read
     }
 
     pub fn set_volume(&self, vol: f32) {
@@ -617,6 +685,7 @@ impl AudioConsumer {
 
         let playing = self.shared.is_playing.load(Ordering::Acquire);
         let muted = self.shared.muted.load(Ordering::Relaxed);
+        let broadcast_on = self.shared.broadcast_enabled.load(Ordering::Relaxed);
         let target_gain = if playing && !muted {
             let v = self.shared.volume();
             v * v
@@ -662,7 +731,7 @@ impl AudioConsumer {
                 self.current_gain -= gain_ramp_step;
             }
 
-            let (out_l, out_r, scope_mono) = if playing && self.consumer.slots() >= 2 {
+            let (out_l, out_r, scope_mono, bc_l, bc_r) = if playing && self.consumer.slots() >= 2 {
                 // Soft fade-in envelope when recovering from underrun or initial start
                 if self.underrun_gain < 1.0 {
                     self.underrun_gain = (self.underrun_gain + resume_ramp_step).min(1.0);
@@ -686,12 +755,19 @@ impl AudioConsumer {
                 let r = soft_limit(raw_r * eff_gain);
                 self.last_l = l;
                 self.last_r = r;
+
+                // Post-EQ unity-gain broadcast stereo (independent of local mute/volume — ideal for 3D game radio!)
+                let bl = soft_limit(raw_l * self.underrun_gain);
+                let br = soft_limit(raw_r * self.underrun_gain);
+                self.last_bc_l = bl;
+                self.last_bc_r = br;
+
                 let viz_mono = if muted {
                     0.0
                 } else {
                     (raw_l + raw_r) * 0.5 * self.underrun_gain
                 };
-                (l, r, viz_mono)
+                (l, r, viz_mono, bl, br)
             } else {
                 // Paused or temporary underrun: decay last output smoothly to 0.0 (zero click!)
                 if playing {
@@ -706,8 +782,23 @@ impl AudioConsumer {
                 if self.last_r.abs() < 1e-6 {
                     self.last_r = 0.0;
                 }
-                (self.last_l, self.last_r, 0.0)
+                self.last_bc_l *= underrun_decay;
+                self.last_bc_r *= underrun_decay;
+                if self.last_bc_l.abs() < 1e-6 {
+                    self.last_bc_l = 0.0;
+                }
+                if self.last_bc_r.abs() < 1e-6 {
+                    self.last_bc_r = 0.0;
+                }
+                (self.last_l, self.last_r, 0.0, self.last_bc_l, self.last_bc_r)
             };
+
+            if broadcast_on {
+                let bc_idx = (self.local_broadcast_frame as usize) & BROADCAST_RING_MASK;
+                self.shared.broadcast_ring[bc_idx]
+                    .store(pack_stereo_s16le(bc_l, bc_r), Ordering::Relaxed);
+                self.local_broadcast_frame = self.local_broadcast_frame.wrapping_add(1);
+            }
 
             let scope_idx = self.local_scope_pos & SPECTRUM_RING_MASK;
             self.shared.scope_ring[scope_idx].store(scope_mono.to_bits(), Ordering::Relaxed);
@@ -723,6 +814,12 @@ impl AudioConsumer {
             total_frames += 1;
 
             write_stereo_frame(frame, out_channels, out_l, out_r);
+        }
+
+        if broadcast_on {
+            self.shared
+                .broadcast_write_frame
+                .store(self.local_broadcast_frame, Ordering::Release);
         }
 
         self.shared
@@ -825,6 +922,7 @@ impl AudioConsumer {
         let mut bass_sq_sum: f32 = 0.0;
         let mut total_frames: usize = 0;
 
+        let broadcast_on = self.shared.broadcast_enabled.load(Ordering::Relaxed);
         for frame in data.chunks_mut(out_channels) {
             self.last_l *= decay;
             self.last_r *= decay;
@@ -833,6 +931,20 @@ impl AudioConsumer {
             }
             if self.last_r.abs() < 1e-6 {
                 self.last_r = 0.0;
+            }
+            self.last_bc_l *= decay;
+            self.last_bc_r *= decay;
+            if self.last_bc_l.abs() < 1e-6 {
+                self.last_bc_l = 0.0;
+            }
+            if self.last_bc_r.abs() < 1e-6 {
+                self.last_bc_r = 0.0;
+            }
+            if broadcast_on {
+                let bc_idx = (self.local_broadcast_frame as usize) & BROADCAST_RING_MASK;
+                self.shared.broadcast_ring[bc_idx]
+                    .store(pack_stereo_s16le(self.last_bc_l, self.last_bc_r), Ordering::Relaxed);
+                self.local_broadcast_frame = self.local_broadcast_frame.wrapping_add(1);
             }
             let mono = (self.last_l + self.last_r) * 0.5;
             self.lp_state += lp_alpha * (mono - self.lp_state);
@@ -843,6 +955,11 @@ impl AudioConsumer {
             total_frames += 1;
             write_stereo_frame(frame, out_channels, self.last_l, self.last_r);
         }
+        if broadcast_on {
+            self.shared
+                .broadcast_write_frame
+                .store(self.local_broadcast_frame, Ordering::Release);
+        }
         self.smoothed_level *= 0.85;
         if self.smoothed_level < 1e-4 {
             self.smoothed_level = 0.0;
@@ -852,6 +969,13 @@ impl AudioConsumer {
             .store(self.smoothed_level.to_bits(), Ordering::Relaxed);
         self.update_bass_and_beat(bass_sq_sum, total_frames, sample_rate);
     }
+}
+
+#[inline(always)]
+fn pack_stereo_s16le(l: f32, r: f32) -> u32 {
+    let li = (l.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16;
+    let ri = (r.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16;
+    (li as u32) | ((ri as u32) << 16)
 }
 
 #[inline(always)]

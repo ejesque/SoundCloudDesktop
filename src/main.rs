@@ -4,6 +4,7 @@ mod api;
 mod assets;
 mod audio;
 mod auth;
+mod broadcast;
 mod config;
 mod discord_rpc;
 mod i18n;

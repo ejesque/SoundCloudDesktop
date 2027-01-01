@@ -142,6 +142,7 @@ pub enum AppAction {
     RefreshClientId,
     ApplyProxyConfig,
     UpdateDiscordConfig,
+    UpdateLocalBroadcastConfig,
     UpdateEqualizer,
     // VLESS / Xray-core VPN actions
     FetchVlessSubscription(String),

@@ -158,6 +158,27 @@ impl Default for DiscordRpcConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct LocalBroadcastConfig {
+    /// Disabled by default: when enabled, exposes a localhost-only HTTP/SSE/WAV/PCM server on `127.0.0.1:<port>`.
+    pub enabled: bool,
+    /// Localhost TCP port (1024..=65535). Default: 18765.
+    pub port: u16,
+    /// Allow external local processes to control playback via `POST /control` (off by default).
+    pub allow_control: bool,
+}
+
+impl Default for LocalBroadcastConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 18765,
+            allow_control: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProxyConfig {
     pub use_system_proxy: bool,
     pub custom_proxy_url: String,
@@ -445,6 +466,7 @@ pub struct AppConfig {
     pub equalizer: EqualizerConfig,
     pub include_reposts_in_feed: bool,
     pub discord_rpc: DiscordRpcConfig,
+    pub local_broadcast: LocalBroadcastConfig,
     pub proxy: ProxyConfig,
     pub vpn: VpnConfig,
     pub search_history: Vec<String>,
@@ -473,6 +495,7 @@ impl Default for AppConfig {
             equalizer: EqualizerConfig::default(),
             include_reposts_in_feed: true,
             discord_rpc: DiscordRpcConfig::default(),
+            local_broadcast: LocalBroadcastConfig::default(),
             proxy: ProxyConfig::default(),
             vpn: VpnConfig::default(),
             search_history: Vec::new(),
