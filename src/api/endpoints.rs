@@ -723,9 +723,11 @@ impl SoundCloudClient {
 
     /// Dispatches official SoundCloud EventGateway audio playback telemetry (`play`, `checkpoint`,
     /// `pause`) to `POST https://api-v2.soundcloud.com/me` using the exact `soundcloud.com`
-    /// EventGateway v1.27.47 schema (including `analytics_id`, `queue_id`, `queue_source_id`,
-    /// `page_name`, `page_urn`, `source`, `in_playlist`, `playlist_position`, `track_authorization`)
+    /// EventGateway v1.27.47 schema (including fresh `track_authorization`, `analytics_id`,
+    /// `queue_id`, `queue_source_id`, `page_name`, `page_urn`, `source`, `in_playlist`,
+    /// `playlist_position`, `pause_reason` (`track_finished`/`skip`/`pause`/`end_of_content`))
     /// so play counts, listening duration, and "More of what you like" recommendations update.
+    #[allow(clippy::too_many_arguments)]
     pub async fn report_playback_event(
         &self,
         track: &Track,
@@ -734,6 +736,81 @@ impl SoundCloudClient {
         playhead_ms: u64,
         event_ctx: &AudioEventContext,
         trigger: &str,
+        pause_reason: Option<&'static str>,
+    ) -> Result<()> {
+        if track.id == 0 {
+            return Ok(());
+        }
+        // Always ensure `audio(play)` carries a valid SoundCloud `track_authorization`, `policy`,
+        // `monetization_model`, and `user.id` (`track_owner`) — cached playlist/history tracks can
+        // otherwise omit `track_authorization`, causing downstream play/ML counters to drop them.
+        let hydrated_track;
+        let eff_track = if action == "play"
+            && (track.track_authorization.is_none()
+                || track.policy.is_none()
+                || track.user.as_ref().map(|u| u.id).unwrap_or(0) == 0)
+        {
+            match self.get_track(track.id).await {
+                Ok(fresh) => {
+                    hydrated_track = fresh;
+                    &hydrated_track
+                }
+                Err(_) => track,
+            }
+        } else {
+            track
+        };
+
+        let now = chrono::Utc::now();
+        let now_ms = now.timestamp_millis().max(0) as u64;
+        let sent_at = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let app_ver = self.app_version();
+        let auth_token = self.oauth_token();
+        let anon_id = self.anonymous_id();
+        let analytics_id = self.analytics_id();
+        let envelope = build_audio_event_payload(
+            eff_track,
+            user_id,
+            action,
+            playhead_ms,
+            event_ctx,
+            trigger,
+            pause_reason,
+            &anon_id,
+            analytics_id.as_deref(),
+            self.session_id(),
+            &app_ver,
+            now_ms,
+            sent_at,
+            (!auth_token.is_empty()).then_some(auth_token),
+        );
+        let has_track_auth = envelope
+            .events
+            .first()
+            .and_then(|e| e.payload.track_authorization.as_ref())
+            .is_some();
+        let status = self.post_eventgateway_json(&envelope).await?;
+        tracing::info!(
+            "SoundCloud EventGateway audio({}) accepted for track {} at {}ms (user={:?}, track_auth={}, pause_reason={:?}, analytics_id={}, HTTP {})",
+            action,
+            eff_track.id,
+            playhead_ms,
+            user_id,
+            has_track_auth,
+            pause_reason,
+            analytics_id.is_some(),
+            status
+        );
+        Ok(())
+    }
+
+    /// Dispatches official SoundCloud EventGateway `audio_performance` (`v1.27.47`, `play_start`)
+    /// matching `soundcloud.com` Maestro playback start telemetry.
+    pub async fn report_audio_performance(
+        &self,
+        track: &Track,
+        user_id: Option<u64>,
+        latency_ms: u64,
     ) -> Result<()> {
         if track.id == 0 {
             return Ok(());
@@ -745,30 +822,98 @@ impl SoundCloudClient {
         let auth_token = self.oauth_token();
         let anon_id = self.anonymous_id();
         let analytics_id = self.analytics_id();
-        let envelope = build_audio_event_payload(
-            track,
-            user_id,
-            action,
-            playhead_ms,
-            event_ctx,
-            trigger,
-            &anon_id,
-            analytics_id.as_deref(),
-            self.session_id(),
-            &app_ver,
-            now_ms,
-            sent_at,
-            (!auth_token.is_empty()).then_some(auth_token),
-        );
-        let status = self.post_eventgateway_json(&envelope).await?;
-        tracing::info!(
-            "SoundCloud EventGateway audio({}) accepted for track {} at {}ms (analytics_id={}, HTTP {})",
-            action,
-            track.id,
-            playhead_ms,
-            analytics_id.is_some(),
-            status
-        );
+        let is_hq = track.has_hq_transcoding();
+        let (protocol, player_type, preset, bitrate, format) = track
+            .media
+            .as_ref()
+            .and_then(|m| {
+                m.transcodings
+                    .iter()
+                    .find(|t| !t.snipped)
+                    .or_else(|| m.transcodings.first())
+            })
+            .map(|tc| {
+                let raw_proto = tc.format.protocol.to_ascii_lowercase();
+                let (proto, ptype) = if raw_proto == "progressive" || raw_proto == "http" {
+                    ("http", "MaestroHTML5")
+                } else if raw_proto.contains("encrypted") {
+                    ("encrypted-hls", "MaestroHLSMSE")
+                } else {
+                    ("hls", "MaestroHLSMSE")
+                };
+                let br = if tc.preset.contains("256") || tc.quality.as_deref() == Some("hq") {
+                    256u32
+                } else if tc.preset.contains("160") {
+                    160u32
+                } else {
+                    128u32
+                };
+                let fmt = if tc.format.mime_type.contains("mp4") || tc.preset.contains("aac") {
+                    "aac"
+                } else if tc.format.mime_type.contains("ogg") || tc.preset.contains("opus") {
+                    "opus"
+                } else {
+                    "mp3"
+                };
+                let pr = (!tc.preset.trim().is_empty()).then(|| tc.preset.clone());
+                (proto, ptype, pr, br, fmt)
+            })
+            .unwrap_or(("hls", "MaestroHLSMSE", None, 160, "aac"));
+
+        let mut payload = serde_json::json!({
+            "anonymous_id": anon_id,
+            "session_id": self.session_id(),
+            "client_id": super::SC_WEB_CLIENT_APPLICATION_ID,
+            "ts": now_ms,
+            "url": track.permalink_url.as_deref().unwrap_or("https://soundcloud.com/"),
+            "app_version": app_ver,
+            "type": "play_start",
+            "latency": latency_ms,
+            "protocol": protocol,
+            "player_type": player_type,
+            "host": "cf-hls-media.sndcdn.com",
+            "bitrate": bitrate,
+            "format": format,
+            "preloaded": false,
+            "app_state": "foreground",
+            "track_urn": canonical_track_urn(track),
+            "quality": if is_hq { "hq" } else { "sq" },
+            "audio_quality_mode": if is_hq { "high" } else { "standard" },
+            "entity_type": "track",
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(uid) = user_id.filter(|&id| id != 0) {
+                obj.insert(
+                    "user".to_string(),
+                    serde_json::Value::String(format!("soundcloud:users:{uid}")),
+                );
+            }
+            if let Some(aid) = analytics_id.filter(|s| !s.is_empty()) {
+                obj.insert("analytics_id".to_string(), serde_json::Value::String(aid));
+            }
+            if let Some(pr) = preset {
+                obj.insert("preset".to_string(), serde_json::Value::String(pr));
+            }
+        }
+
+        let mut envelope = serde_json::json!({
+            "events": [{
+                "event": "audio_performance",
+                "version": "v1.27.47",
+                "payload": payload,
+            }],
+            "sent_at": sent_at,
+        });
+        if !auth_token.is_empty() {
+            if let Some(obj) = envelope.as_object_mut() {
+                obj.insert(
+                    "auth_token".to_string(),
+                    serde_json::Value::String(auth_token),
+                );
+            }
+        }
+
+        let _ = self.post_eventgateway_json(&envelope).await?;
         Ok(())
     }
 
@@ -1089,6 +1234,7 @@ pub(crate) fn build_audio_event_payload(
     playhead_ms: u64,
     event_ctx: &AudioEventContext,
     trigger: &str,
+    explicit_pause_reason: Option<&'static str>,
     anonymous_id: &str,
     analytics_id: Option<&str>,
     session_id: &str,
@@ -1124,15 +1270,23 @@ pub(crate) fn build_audio_event_payload(
         })
         .unwrap_or(("hls", "MaestroHLSMSE", None));
 
-    let in_playlist = event_ctx
+    // Exact soundcloud.com `trackAudioEvent` behavior (`D = p.playlist ? M.getUrn() : null`,
+    // `U = M ? M.getSoundIndex(p) : null`): regular playlists populate `in_playlist`, while
+    // system playlists populate `playlist_position` + `source` + `page_urn`.
+    let ctx_urn_trimmed = event_ctx
         .context_urn
         .as_deref()
         .map(str::trim)
-        .filter(|s| {
+        .filter(|s| !s.is_empty());
+    let in_playlist = ctx_urn_trimmed
+        .filter(|s| s.starts_with("soundcloud:playlists:"))
+        .map(str::to_string);
+    let playlist_position = if ctx_urn_trimmed
+        .map(|s| {
             s.starts_with("soundcloud:playlists:") || s.starts_with("soundcloud:system-playlists:")
         })
-        .map(str::to_string);
-    let playlist_position = if in_playlist.is_some() {
+        .unwrap_or(false)
+    {
         event_ctx.playlist_position
     } else {
         None
@@ -1156,9 +1310,10 @@ pub(crate) fn build_audio_event_payload(
     } else {
         None
     };
-    // Exact soundcloud.com pause_reason helper: `t || (userInitiated && "pause" === action ? "pause" : null)`
-    let pause_reason = if action == "pause" && trigger == "manual" {
-        Some("pause")
+    // Exact soundcloud.com pause_reason helper: explicit reason (`track_finished`, `skip`,
+    // `end_of_content`, `pause`), falling back to `pause` when userInitiated && action == "pause".
+    let pause_reason = if action == "pause" {
+        explicit_pause_reason.or_else(|| (trigger == "manual").then_some("pause"))
     } else {
         None
     };
@@ -1436,6 +1591,7 @@ mod tests {
             0,
             &ev_ctx,
             "manual",
+            None,
             "111111-222222-333333-444444",
             Some("analytics-uuid-9999"),
             "11111111-2222-4333-8444-555555555555",
@@ -1469,9 +1625,9 @@ mod tests {
         assert_eq!(ev_json["events"][0]["payload"]["track"], "soundcloud:tracks:987654321");
         assert_eq!(ev_json["events"][0]["payload"]["track_owner"], "soundcloud:users:777");
         assert_eq!(ev_json["events"][0]["payload"]["user"], "soundcloud:users:4242");
-        assert_eq!(
-            ev_json["events"][0]["payload"]["in_playlist"],
-            "soundcloud:system-playlists:personalized-tracks::4242"
+        assert!(
+            ev_json["events"][0]["payload"].get("in_playlist").is_none(),
+            "system playlists belong in source/page_urn, not in_playlist"
         );
         assert_eq!(ev_json["events"][0]["payload"]["playhead_position"], 0);
         assert_eq!(ev_json["events"][0]["payload"]["track_length"], 185_000);
@@ -1481,9 +1637,10 @@ mod tests {
             &track,
             Some(4242),
             "pause",
-            5000,
+            185_000,
             &AudioEventContext::default(),
-            "manual",
+            "auto",
+            Some("track_finished"),
             "111111-222222-333333-444444",
             Some("analytics-uuid-9999"),
             "11111111-2222-4333-8444-555555555555",
@@ -1494,7 +1651,10 @@ mod tests {
         );
         let pause_json = serde_json::to_value(&pause_ev).unwrap();
         assert!(pause_json["events"][0]["payload"].get("track_authorization").is_none());
-        assert_eq!(pause_json["events"][0]["payload"]["pause_reason"], "pause");
+        assert_eq!(
+            pause_json["events"][0]["payload"]["pause_reason"],
+            "track_finished"
+        );
     }
 
     #[test]

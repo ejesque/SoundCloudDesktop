@@ -1456,6 +1456,7 @@ impl SoundCloudApp {
                                 if now_playing { "play" } else { "pause" },
                                 (snap.position_secs * 1000.0) as u64,
                                 "manual",
+                                (!now_playing).then_some("pause"),
                             );
                         }
                         self.sync_discord_rpc(now_playing, snap.position_secs, snap.duration_secs);
@@ -1471,12 +1472,14 @@ impl SoundCloudApp {
                                 "pause",
                                 (prev_snap.position_secs * 1000.0) as u64,
                                 "manual",
+                                Some("pause"),
                             );
                             self.spawn_report_playback_event(
                                 tr,
                                 "play",
                                 (secs * 1000.0) as u64,
                                 "manual",
+                                None,
                             );
                         }
                     }
@@ -2497,7 +2500,11 @@ impl SoundCloudApp {
     /// Flushes a closing EventGateway `pause` event (and `/me/play-history` if >= 1s listened)
     /// for the currently playing track before switching/skipping to another track so SoundCloud's
     /// analytics and recommendation engine receives exact listen duration!
-    fn flush_closing_pause_for_current(&mut self, trigger: &'static str) {
+    fn flush_closing_pause_for_current(
+        &mut self,
+        trigger: &'static str,
+        pause_reason: &'static str,
+    ) {
         if self.play_session_seq == 0 {
             return;
         }
@@ -2513,11 +2520,13 @@ impl SoundCloudApp {
             self.record_track_played_official(prev_track.clone());
         }
         if self.play_started_reported_seq == self.play_session_seq {
+            self.play_started_reported_seq = 0;
             self.spawn_report_playback_event(
                 prev_track,
                 "pause",
                 (snap.position_secs * 1000.0) as u64,
                 trigger,
+                Some(pause_reason),
             );
         }
     }
@@ -2526,8 +2535,8 @@ impl SoundCloudApp {
         let Some(track) = self.queue.get(idx).cloned() else {
             return;
         };
-        // Report exact closing playhead for the outgoing track before replacing it
-        self.flush_closing_pause_for_current("manual");
+        // Report exact closing playhead ("skip") for the outgoing track before replacing it
+        self.flush_closing_pause_for_current("manual", "skip");
 
         self.queue_index = Some(idx);
         self.play_session_seq = self.play_session_seq.wrapping_add(1).max(1);
@@ -2643,7 +2652,9 @@ impl SoundCloudApp {
         action: &'static str,
         playhead_ms: u64,
         trigger: &'static str,
+        pause_reason: Option<&'static str>,
     ) {
+        let eff_track = self.audio.resolved_track(track.id).unwrap_or(track);
         let client = self.client.clone();
         let my_user_id = self.me.as_ref().map(|u| u.id);
         let event_ctx = AudioEventContext {
@@ -2658,21 +2669,27 @@ impl SoundCloudApp {
         self.rt.spawn(async move {
             if let Err(e) = client
                 .report_playback_event(
-                    &track,
+                    &eff_track,
                     my_user_id,
                     action,
                     playhead_ms,
                     &event_ctx,
                     trigger,
+                    pause_reason,
                 )
                 .await
             {
                 tracing::warn!(
                     "Failed to send SoundCloud EventGateway {} event for track {}: {}",
                     action,
-                    track.id,
+                    eff_track.id,
                     e
                 );
+            }
+            if action == "play" && playhead_ms < 2000 {
+                let _ = client
+                    .report_audio_performance(&eff_track, my_user_id, 240)
+                    .await;
             }
         });
     }
@@ -3342,7 +3359,7 @@ impl SoundCloudApp {
 
 impl Drop for SoundCloudApp {
     fn drop(&mut self) {
-        self.flush_closing_pause_for_current("manual");
+        self.flush_closing_pause_for_current("manual", "pause");
         self.audio.stop();
         if let Some(auth) = self.in_app_auth.take() {
             auth.cancel();
@@ -3455,6 +3472,7 @@ impl rust_glass::App for SoundCloudApp {
                     "play",
                     (snap.position_secs * 1000.0) as u64,
                     "manual",
+                    None,
                 );
             }
         }
@@ -3491,6 +3509,7 @@ impl rust_glass::App for SoundCloudApp {
                     "checkpoint",
                     (snap.position_secs * 1000.0) as u64,
                     "auto",
+                    None,
                 );
             }
         }
@@ -3503,12 +3522,26 @@ impl rust_glass::App for SoundCloudApp {
                     self.play_history_reported_seq = self.play_session_seq;
                     self.record_track_played_official(track.clone());
                 }
-                // Official `AudioEventGenerator` emits `pause` at end-of-track (trigger: auto)
+                // Clear session flag first so `advance_track` -> `play_queue_index` NEVER emits a duplicate pause!
+                self.play_started_reported_seq = 0;
+                // Official `AudioEventGenerator` emits `pause` with `pause_reason: "track_finished"`
+                // (or `"end_of_content"` if this was the last track and autoplay is off).
+                let has_more = self.repeat != RepeatMode::Off
+                    || self.config.autoplay_related
+                    || self
+                        .queue_index
+                        .map(|i| i + 1 < self.queue.len())
+                        .unwrap_or(false);
                 self.spawn_report_playback_event(
                     track,
                     "pause",
                     (snap.duration_secs * 1000.0) as u64,
                     "auto",
+                    Some(if has_more {
+                        "track_finished"
+                    } else {
+                        "end_of_content"
+                    }),
                 );
             }
             self.advance_track(false);
@@ -4085,6 +4118,7 @@ impl rust_glass::App for SoundCloudApp {
                 self.theater_settings_open,
                 snap.position_secs,
                 snap.duration_secs,
+                snap.leading_silence_secs,
                 is_playing,
                 snap.bass_level,
                 snap.beat_pulse,

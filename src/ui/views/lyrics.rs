@@ -29,6 +29,8 @@ pub struct LyricsViewState {
     pub last_synced_frame: u64,
     pub last_synced_width: i32,
     pub last_track_id: Option<u64>,
+    pub smooth_pos: f64,
+    pub smooth_pos_valid: bool,
     pub smoothed_spectrum: [f32; SPECTRUM_BANDS],
 }
 
@@ -48,6 +50,8 @@ impl Default for LyricsViewState {
             last_synced_frame: 0,
             last_synced_width: 0,
             last_track_id: None,
+            smooth_pos: 0.0,
+            smooth_pos_valid: false,
             smoothed_spectrum: [0.0; SPECTRUM_BANDS],
         }
     }
@@ -65,6 +69,8 @@ impl LyricsViewState {
             self.plain_scroll_spring = Spring::new(0.0);
             self.manual_scroll_until = 0.0;
             self.force_snap_scroll = true;
+            self.smooth_pos = 0.0;
+            self.smooth_pos_valid = false;
         }
     }
 
@@ -73,6 +79,22 @@ impl LyricsViewState {
     pub fn force_resync_scroll(&mut self) {
         self.manual_scroll_until = 0.0;
         self.force_snap_scroll = true;
+        self.smooth_pos_valid = false;
+    }
+
+    /// Smoothly interpolates the audio clock between WASAPI render chunks at native monitor FPS
+    /// so word-by-word highlights glide with zero chunk-staircase jitter and instant seek snapping.
+    fn update_smooth_clock(&mut self, reported_pos: f64, is_playing: bool, dt: f32) -> f64 {
+        let dt = (dt as f64).clamp(0.0, 0.05);
+        if !self.smooth_pos_valid || !is_playing || (reported_pos - self.smooth_pos).abs() > 0.30 {
+            self.smooth_pos = reported_pos.max(0.0);
+            self.smooth_pos_valid = true;
+        } else {
+            self.smooth_pos += dt;
+            let k = 1.0 - (-12.0 * dt).exp();
+            self.smooth_pos = (self.smooth_pos + (reported_pos - self.smooth_pos) * k).max(0.0);
+        }
+        self.smooth_pos
     }
 
     fn update_spectrum(&mut self, raw: &[f32; SPECTRUM_BANDS], is_playing: bool, dt: f32) {
@@ -215,6 +237,7 @@ pub fn show_lyrics_overlay(
     settings_open: bool,
     position_secs: f64,
     actual_duration_secs: f64,
+    leading_silence_secs: f64,
     is_playing: bool,
     bass_level: f32,
     beat_pulse: f32,
@@ -236,6 +259,7 @@ pub fn show_lyrics_overlay(
 
     let track_id = current_track.map(|t| t.id);
     view_state.reset_for_track(track_id);
+    let smooth_pos = view_state.update_smooth_clock(position_secs, is_playing, ctx.dt);
     view_state.update_spectrum(spectrum, is_playing, ctx.dt);
 
     // Step compact Theater Settings popover spring up front for exact occlusion checking
@@ -400,8 +424,9 @@ pub fn show_lyrics_overlay(
                         &mut ui,
                         right_rect,
                         lyrics,
-                        position_secs,
+                        smooth_pos,
                         eff_track_dur,
+                        leading_silence_secs,
                         &cols,
                         31.0,
                         active_popover_rect,
@@ -434,8 +459,9 @@ pub fn show_lyrics_overlay(
                     vec2(inner.width(), (inner.height() - top_h - 10.0).max(160.0)),
                 ),
                 lyrics,
-                position_secs,
+                smooth_pos,
                 eff_track_dur,
+                leading_silence_secs,
                 &cols,
                 25.0,
                 active_popover_rect,
@@ -1001,6 +1027,7 @@ fn paint_lyrics_panel(
     lyrics: &TrackLyrics,
     position_secs: f64,
     actual_duration_secs: f64,
+    leading_silence_secs: f64,
     cols: &CoverColors,
     font_size: f32,
     popover_rect: Option<Rect>,
@@ -1016,6 +1043,7 @@ fn paint_lyrics_panel(
             lyrics,
             position_secs,
             actual_duration_secs,
+            leading_silence_secs,
             cols,
             font_size,
             popover_rect,
@@ -1149,7 +1177,7 @@ fn resolve_active_flow_index(
                 } else {
                     next_start
                 };
-                if aligned_lyric_pos + 0.06 >= line.time_secs && aligned_lyric_pos < line_window_end
+                if aligned_lyric_pos + 0.02 >= line.time_secs && aligned_lyric_pos < line_window_end
                 {
                     return Some(fi);
                 }
@@ -1165,7 +1193,7 @@ fn resolve_active_flow_index(
     let mut fallback_idx = None;
     for (fi, item) in flow.iter().enumerate() {
         if let LyricFlowItem::Line(li) = *item {
-            if aligned_lyric_pos + 0.06 >= synced[li].time_secs {
+            if aligned_lyric_pos + 0.02 >= synced[li].time_secs {
                 fallback_idx = Some(fi);
             }
         }
@@ -1180,6 +1208,7 @@ fn paint_synced_lyrics_stream(
     lyrics: &TrackLyrics,
     position_secs: f64,
     actual_duration_secs: f64,
+    leading_silence_secs: f64,
     cols: &CoverColors,
     font_size: f32,
     popover_rect: Option<Rect>,
@@ -1187,8 +1216,9 @@ fn paint_synced_lyrics_stream(
     assets: &mut Assets,
     actions: &mut Vec<AppAction>,
 ) {
+    // Speaker-aligned time (no stacked +130ms early lead; auto-compensates SoundCloud silence padding)
     let aligned_lyric_pos =
-        lyrics.playback_to_lyric_time(position_secs + 0.07, actual_duration_secs);
+        lyrics.playback_to_lyric_time(position_secs, actual_duration_secs, leading_silence_secs);
     let max_text_w = (bounds.width() - 48.0).max(200.0);
 
     let flow = build_lyric_flow(lyrics);
@@ -1390,8 +1420,11 @@ fn paint_synced_lyrics_stream(
                     ui.ctx.set_cursor_pointer();
                 }
                 if resp.clicked && !pointer_on_popover {
-                    let seek_secs =
-                        lyrics.lyric_to_playback_time(line.time_secs, actual_duration_secs);
+                    let seek_secs = lyrics.lyric_to_playback_time(
+                        line.time_secs,
+                        actual_duration_secs,
+                        leading_silence_secs,
+                    );
                     actions.push(AppAction::Seek(seek_secs));
                     view_state.manual_scroll_until = 0.0;
                 }

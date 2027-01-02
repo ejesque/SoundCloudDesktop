@@ -1,6 +1,6 @@
 [package]
 name = "soundcloud-installer"
-version = "0.1.29"
+version = "0.1.30"
 edition = "2024"
 description = "Liquid Glass Windows Installer and Uninstaller for SoundCloudDesktop"
 

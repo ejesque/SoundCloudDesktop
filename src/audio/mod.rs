@@ -41,6 +41,7 @@ pub struct AudioSnapshot {
     pub status: PlaybackStatus,
     pub position_secs: f64,
     pub duration_secs: f64,
+    pub leading_silence_secs: f64,
     pub buffered_secs: f64,
     pub audio_level: f32,
     pub bass_level: f32,
@@ -67,6 +68,8 @@ pub struct AudioEngine {
     generation: Arc<AtomicU64>,
     status: Arc<RwLock<PlaybackStatus>>,
     duration_secs: Arc<RwLock<f64>>,
+    leading_silence_secs: Arc<RwLock<f64>>,
+    resolved_track: Arc<RwLock<Option<Track>>>,
     quality_badge: Arc<RwLock<Option<StreamQualityBadge>>>,
     active_source: Arc<RwLock<ActiveSource>>,
     client: SoundCloudClient,
@@ -100,6 +103,8 @@ impl AudioEngine {
             generation: Arc::new(AtomicU64::new(0)),
             status: Arc::new(RwLock::new(PlaybackStatus::Idle)),
             duration_secs: Arc::new(RwLock::new(0.0)),
+            leading_silence_secs: Arc::new(RwLock::new(0.0)),
+            resolved_track: Arc::new(RwLock::new(None)),
             quality_badge: Arc::new(RwLock::new(None)),
             active_source: Arc::new(RwLock::new(ActiveSource::None)),
             client,
@@ -111,12 +116,14 @@ impl AudioEngine {
         let finished = self.shared.finished.swap(false, Ordering::Relaxed);
         let status = self.status.read().clone();
         let dur = *self.duration_secs.read();
+        let leading_silence = *self.leading_silence_secs.read();
         let pos = self.shared.position_secs().min(dur.max(0.0));
         let buffered = (pos + self.shared.buffered_secs()).min(dur.max(pos));
         AudioSnapshot {
             status,
             position_secs: pos,
             duration_secs: dur,
+            leading_silence_secs: leading_silence,
             buffered_secs: buffered,
             audio_level: self.shared.level(),
             bass_level: self.shared.bass_level(),
@@ -144,6 +151,16 @@ impl AudioEngine {
 
     pub fn shared_buffer(&self) -> Arc<AudioSharedBuffer> {
         self.shared.clone()
+    }
+
+    /// Returns the hydrated `Track` (including fresh `track_authorization`, `policy`, and `media`)
+    /// resolved for the active stream, if it matches `track_id`.
+    pub fn resolved_track(&self, track_id: u64) -> Option<Track> {
+        self.resolved_track
+            .read()
+            .as_ref()
+            .filter(|t| t.id == track_id)
+            .cloned()
     }
 
     pub fn toggle_play_pause(&self) -> bool {
@@ -192,6 +209,8 @@ impl AudioEngine {
         self.shared.reset_for_position(0.0);
         *self.status.write() = PlaybackStatus::Loading;
         *self.duration_secs.write() = (track.effective_duration_ms() as f64) / 1000.0;
+        *self.leading_silence_secs.write() = 0.0;
+        *self.resolved_track.write() = None;
         *self.quality_badge.write() = None;
         *self.active_source.write() = ActiveSource::None;
 
@@ -200,6 +219,8 @@ impl AudioEngine {
         let generation = self.generation.clone();
         let status = self.status.clone();
         let duration_secs = self.duration_secs.clone();
+        let leading_silence_secs = self.leading_silence_secs.clone();
+        let resolved_track_slot = self.resolved_track.clone();
         let quality_badge = self.quality_badge.clone();
         let active_source = self.active_source.clone();
 
@@ -218,8 +239,8 @@ impl AudioEngine {
                 }
             }
 
-            let resolved = match client
-                .resolve_track_stream(&track, quality_pref, prefer_aes_hls)
+            let (fresh_track, resolved) = match client
+                .resolve_track_stream_fresh(&track, quality_pref, prefer_aes_hls)
                 .await
             {
                 Ok(r) => r,
@@ -245,6 +266,7 @@ impl AudioEngine {
                 return;
             }
 
+            *resolved_track_slot.write() = Some(fresh_track);
             *quality_badge.write() = Some(resolved.badge());
 
             match resolved {
@@ -313,6 +335,8 @@ impl AudioEngine {
                             let actual_dur = (pcm.len() / 2) as f64 / (rate.max(1) as f64);
                             let final_dur = if actual_dur > 1.0 { actual_dur } else { est_dur };
                             *duration_secs.write() = final_dur;
+                            *leading_silence_secs.write() =
+                                measure_leading_silence_secs(&pcm, rate);
 
                             let pcm_arc = Arc::new(pcm);
                             *active_source.write() = ActiveSource::Progressive {
@@ -375,6 +399,7 @@ impl AudioEngine {
                         generation,
                         stream_gen,
                         status,
+                        Some(leading_silence_secs),
                         playlist,
                         init_seg,
                         0.0,
@@ -454,6 +479,7 @@ impl AudioEngine {
                         generation,
                         stream_gen,
                         status,
+                        None,
                         playlist,
                         init_seg,
                         clamped,
@@ -548,6 +574,7 @@ async fn stream_hls_from_position(
     generation: Arc<AtomicU64>,
     stream_gen: u64,
     status: Arc<RwLock<PlaybackStatus>>,
+    leading_silence_slot: Option<Arc<RwLock<f64>>>,
     playlist: HlsPlaylist,
     init_segment: Option<Arc<Vec<u8>>>,
     start_secs: f64,
@@ -623,10 +650,14 @@ async fn stream_hls_from_position(
     let dec_started = started_playback.clone();
     let dec_any = decoded_any.clone();
     let skip_initial_frames = ((first_seg_offset_secs * out_rate as f64) as u64).max(0);
+    let measure_silence = start_idx == 0 && start_secs < 0.05 && leading_silence_slot.is_some();
 
     let decoder_handle = tokio::task::spawn_blocking(move || -> Result<u64> {
         let source = Box::new(ChannelMediaSource::new(byte_rx));
         let mut remaining_skip_frames = skip_initial_frames;
+        let mut silence_done = !measure_silence;
+        let mut silent_frames: u64 = 0;
+        let max_silence_frames = (out_rate as u64).saturating_mul(5);
 
         let res = decode_media_source_continuous(source, &hint, out_rate, |pcm| {
             if dec_gen.load(Ordering::SeqCst) != stream_gen {
@@ -647,6 +678,19 @@ async fn stream_hls_from_position(
 
             if slice.is_empty() {
                 return true;
+            }
+
+            if !silence_done {
+                for frame in slice.chunks_exact(2) {
+                    if frame[0].abs().max(frame[1].abs()) >= 0.003 || silent_frames >= max_silence_frames {
+                        silence_done = true;
+                        if let Some(ref slot) = leading_silence_slot {
+                            *slot.write() = silent_frames as f64 / (out_rate.max(1) as f64);
+                        }
+                        break;
+                    }
+                    silent_frames += 1;
+                }
             }
 
             dec_any.store(true, Ordering::Release);
@@ -955,6 +999,21 @@ async fn fetch_and_decrypt_segment(
         Ok(prepare_hls_segment_for_stream(clear, is_fmp4, strip_id3))
     })
     .await?
+}
+
+/// Measures exact leading digital silence (peak `< -50 dBFS` = `0.003`) at the start of stereo
+/// PCM, capped at 5 seconds, used to auto-align synced lyrics on silence-padded SoundCloud uploads.
+fn measure_leading_silence_secs(stereo_pcm: &[f32], sample_rate: u32) -> f64 {
+    let rate = sample_rate.max(1) as usize;
+    let max_frames = rate.saturating_mul(5);
+    let mut silent_frames = 0usize;
+    for frame in stereo_pcm.chunks_exact(2).take(max_frames) {
+        if frame[0].abs().max(frame[1].abs()) >= 0.003 {
+            break;
+        }
+        silent_frames += 1;
+    }
+    silent_frames as f64 / rate as f64
 }
 
 async fn fetch_segment_with_retry(client: &SoundCloudClient, url: &str) -> Result<Vec<u8>> {

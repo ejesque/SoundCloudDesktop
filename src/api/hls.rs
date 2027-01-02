@@ -150,15 +150,15 @@ struct PublicStreamsResponse {
 }
 
 impl SoundCloudClient {
-    /// Resolves the highest-priority playable stream for a track, honoring Go+ OAuth entitlements,
-    /// `track_authorization`, `app_version`, HQ 256kbps AAC, standard HLS/Progressive,
-    /// AES-128 encrypted HLS, and official `api.soundcloud.com/tracks/{urn}/streams` fallback.
-    pub async fn resolve_track_stream(
+    /// Resolves the highest-priority playable stream for a track and also returns the hydrated
+    /// `Track` (containing fresh `track_authorization`, `policy`, `monetization_model`, `media`)
+    /// so playback telemetry always reports verified SoundCloud credentials.
+    pub async fn resolve_track_stream_fresh(
         &self,
         track: &Track,
         quality_pref: AudioQuality,
         prefer_aes_hls: bool,
-    ) -> Result<ResolvedAudioStream> {
+    ) -> Result<(Track, ResolvedAudioStream)> {
         // Re-fetch full track metadata if transcodings or track_authorization are missing,
         // or if the user is authenticated and the cached track looks snipped/blocked (so Go+ rights apply).
         let fresh_track = if track.media.is_none()
@@ -182,7 +182,7 @@ impl SoundCloudClient {
         if transcodings.is_empty() {
             // Try official public streams endpoint as a last resort for authenticated Go+ users
             if let Some(stream) = self.try_public_streams_fallback(&fresh_track, false).await {
-                return Ok(stream);
+                return Ok((fresh_track, stream));
             }
             let reason = if fresh_track.policy.as_deref() == Some("BLOCK") {
                 "Track is blocked in your region or by the rights holder".to_string()
@@ -212,7 +212,7 @@ impl SoundCloudClient {
 
         for tc in &full_transcodings {
             match self.resolve_single_transcoding(&fresh_track, tc).await {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => return Ok((fresh_track, stream)),
                 Err(err) => {
                     let msg = err.to_string();
                     if msg.contains("DRM_CDM_REQUIRED") {
@@ -234,7 +234,7 @@ impl SoundCloudClient {
         // If full api-v2 transcodings were Widevine-locked or missing, try official api.soundcloud.com streams endpoint
         if self.is_authenticated() || saw_widevine_drm || full_transcodings.is_empty() {
             if let Some(stream) = self.try_public_streams_fallback(&fresh_track, true).await {
-                return Ok(stream);
+                return Ok((fresh_track, stream));
             }
         }
 
@@ -250,7 +250,7 @@ impl SoundCloudClient {
                             }
                         }
                     }
-                    return Ok(stream);
+                    return Ok((fresh_track, stream));
                 }
                 Err(err) => {
                     let msg = err.to_string();

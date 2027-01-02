@@ -44,6 +44,7 @@ pub struct LyricLine {
 pub struct TrackLyrics {
     pub synced: Vec<LyricLine>,
     pub plain: Vec<String>,
+    #[allow(dead_code)]
     pub instrumental: bool,
     /// Original studio track duration reported by LRCLIB.
     #[allow(dead_code)]
@@ -68,16 +69,60 @@ impl TrackLyrics {
         1.0
     }
 
-    /// Maps actual audio playback position (seconds) into LRC lyric timeline seconds.
-    pub fn playback_to_lyric_time(&self, pos_secs: f64, actual_track_duration_secs: f64) -> f64 {
+    /// Maps actual audio playback position (seconds) into LRC lyric timeline seconds,
+    /// automatically compensating for extra leading silence on SoundCloud re-uploads when
+    /// it aligns with the duration delta against the studio recording.
+    pub fn playback_to_lyric_time(
+        &self,
+        pos_secs: f64,
+        actual_track_duration_secs: f64,
+        leading_silence_secs: f64,
+    ) -> f64 {
+        let offset = self.auto_leading_offset_secs(actual_track_duration_secs, leading_silence_secs);
         let scale = self.tempo_time_scale(actual_track_duration_secs);
-        (pos_secs / scale).max(0.0)
+        ((pos_secs - offset) / scale).max(0.0)
     }
 
     /// Maps an LRC lyric timestamp (seconds) into the actual audio playback timeline for seeking.
-    pub fn lyric_to_playback_time(&self, lyric_secs: f64, actual_track_duration_secs: f64) -> f64 {
+    pub fn lyric_to_playback_time(
+        &self,
+        lyric_secs: f64,
+        actual_track_duration_secs: f64,
+        leading_silence_secs: f64,
+    ) -> f64 {
+        let offset = self.auto_leading_offset_secs(actual_track_duration_secs, leading_silence_secs);
         let scale = self.tempo_time_scale(actual_track_duration_secs);
-        (lyric_secs * scale).max(0.0)
+        (lyric_secs * scale + offset).max(0.0)
+    }
+
+    /// Computes automatic leading-silence offset (seconds) only when BOTH:
+    /// 1) DSP measured genuine dead silence (`0.25s..=4.5s`) at the start of the SoundCloud file, AND
+    /// 2) the SoundCloud track is longer than the studio LRCLIB duration by a matching amount.
+    /// This avoids shifting tracks that legitimately start with a quiet intro on both versions.
+    pub fn auto_leading_offset_secs(
+        &self,
+        actual_track_duration_secs: f64,
+        leading_silence_secs: f64,
+    ) -> f64 {
+        if !leading_silence_secs.is_finite()
+            || leading_silence_secs < 0.25
+            || leading_silence_secs > 4.5
+        {
+            return 0.0;
+        }
+        let Some(orig_dur) = self.original_duration_secs else {
+            return 0.0;
+        };
+        if !actual_track_duration_secs.is_finite() || actual_track_duration_secs < 15.0 {
+            return 0.0;
+        }
+        let extra_dur = actual_track_duration_secs - orig_dur;
+        // Require the extra duration to confirm prepended silence (within ±0.85s)
+        if extra_dur >= 0.25 && (extra_dur - leading_silence_secs).abs() <= 0.85 {
+            leading_silence_secs.min(extra_dur + 0.25).clamp(0.0, 4.5)
+        } else {
+            0.0
+        }
     }
 
     /// Returns the active synchronized line index at `lyric_pos_secs` (or `None` before the first line).
@@ -88,7 +133,7 @@ impl TrackLyrics {
         }
         let idx = self
             .synced
-            .partition_point(|line| line.time_secs <= lyric_pos_secs + 0.06);
+            .partition_point(|line| line.time_secs <= lyric_pos_secs + 0.02);
         if idx == 0 { None } else { Some(idx - 1) }
     }
 }
@@ -131,9 +176,25 @@ fn parse_timestamp_secs(inner: &str) -> Option<f64> {
     Some(mins * 60.0 + secs)
 }
 
-/// Parses standard LRC (`[mm:ss.xx]`) AND Enhanced LRC (`<mm:ss.xx>word`) into sorted `LyricLine`s.
+/// Parses an LRC `[offset:±NNN]` metadata tag (in milliseconds) into a timestamp shift in seconds.
+/// Per the LRC specification: positive `[offset:+500]` makes lyrics appear 0.5s EARLIER (subtracts
+/// from timestamps); negative `[offset:-500]` makes lyrics appear 0.5s LATER (adds to timestamps).
+fn parse_lrc_offset_secs(tag: &str) -> Option<f64> {
+    let (key, val) = tag.split_once(':')?;
+    if !key.trim().eq_ignore_ascii_case("offset") {
+        return None;
+    }
+    let ms: f64 = val.trim().parse().ok()?;
+    if !ms.is_finite() || ms.abs() > 30_000.0 {
+        return None;
+    }
+    Some(-(ms / 1000.0))
+}
+
+/// Parses standard LRC (`[mm:ss.xx]`), `[offset:±ms]`, AND Enhanced LRC (`<mm:ss.xx>word`) into sorted `LyricLine`s.
 pub fn parse_lrc(raw: &str, track_duration_secs: f64) -> Vec<LyricLine> {
     let mut entries: Vec<(f64, String)> = Vec::new();
+    let mut offset_shift_secs: f64 = 0.0;
 
     for line in raw.lines() {
         let mut rest = line.trim();
@@ -150,6 +211,9 @@ pub fn parse_lrc(raw: &str, track_duration_secs: f64) -> Vec<LyricLine> {
                 line_times.push(ts);
                 rest = rest[close + 1..].trim_start();
             } else {
+                if let Some(shift) = parse_lrc_offset_secs(tag) {
+                    offset_shift_secs = shift;
+                }
                 // Metadata tag like [ar:...], [ti:...], [offset:...]
                 rest = "";
                 break;
@@ -161,6 +225,12 @@ pub fn parse_lrc(raw: &str, track_duration_secs: f64) -> Vec<LyricLine> {
         let text = rest.trim();
         for t in line_times {
             entries.push((t, text.to_string()));
+        }
+    }
+
+    if offset_shift_secs.abs() > 1e-6 {
+        for (t, _) in &mut entries {
+            *t = (*t + offset_shift_secs).max(0.0);
         }
     }
 
@@ -188,7 +258,9 @@ pub fn parse_lrc(raw: &str, track_duration_secs: f64) -> Vec<LyricLine> {
             continue;
         }
 
-        if let Some((clean_text, words)) = parse_enhanced_word_tags(raw_body, start, raw_end) {
+        if let Some((clean_text, words)) =
+            parse_enhanced_word_tags(raw_body, start, raw_end, offset_shift_secs)
+        {
             if !clean_text.is_empty() {
                 let end = words
                     .last()
@@ -225,6 +297,7 @@ fn parse_enhanced_word_tags(
     body: &str,
     line_start: f64,
     line_end: f64,
+    offset_shift_secs: f64,
 ) -> Option<(String, Vec<LyricWord>)> {
     if !body.contains('<') || !body.contains('>') {
         return None;
@@ -247,7 +320,7 @@ fn parse_enhanced_word_tags(
         let tag = &after_open[..close];
         if let Some(ts) = parse_timestamp_secs(tag) {
             found_tag = true;
-            cur_time = ts;
+            cur_time = (ts + offset_shift_secs).max(0.0);
         }
         cursor = &after_open[close + 1..];
     }
@@ -295,7 +368,50 @@ fn parse_enhanced_word_tags(
     Some((full_parts.join(" "), words))
 }
 
-/// Distributes smooth character-weighted word timings across a line when exact `<mm:ss.xx>`
+/// Estimates sung syllable count for Latin and Cyrillic words (vowel-group count)
+/// so word-by-word highlight pacing matches real vocal cadence far better than raw char length.
+fn count_syllables(word: &str) -> f64 {
+    let mut count = 0usize;
+    let mut prev_vowel = false;
+    let mut letters = 0usize;
+    for ch in word.chars() {
+        if !ch.is_alphabetic() {
+            prev_vowel = false;
+            continue;
+        }
+        letters += 1;
+        let lc = ch.to_lowercase().next().unwrap_or(ch);
+        let is_vowel = matches!(
+            lc,
+            'a' | 'e'
+                | 'i'
+                | 'o'
+                | 'u'
+                | 'y'
+                | 'а'
+                | 'е'
+                | 'ё'
+                | 'и'
+                | 'о'
+                | 'у'
+                | 'ы'
+                | 'э'
+                | 'ю'
+                | 'я'
+        );
+        if is_vowel && !prev_vowel {
+            count += 1;
+        }
+        prev_vowel = is_vowel;
+    }
+    if count == 0 {
+        (letters as f64 * 0.45).max(1.0)
+    } else {
+        count as f64
+    }
+}
+
+/// Distributes smooth syllable-weighted word timings across a line when exact `<mm:ss.xx>`
 /// word tags are absent. Caps vocal sweep duration sensibly so long instrumental gaps after a
 /// line never drag out the last word unnaturally.
 fn estimate_word_timings(text: &str, start: f64, raw_end: f64) -> (f64, Vec<LyricWord>) {
@@ -303,35 +419,39 @@ fn estimate_word_timings(text: &str, start: f64, raw_end: f64) -> (f64, Vec<Lyri
     if tokens.is_empty() {
         return (raw_end, Vec::new());
     }
-    let gap = (raw_end - start).max(0.35);
-    let char_count: usize = tokens.iter().map(|w| w.chars().count().max(1)).sum();
-    // Typical singing pace ~75-95 ms per character + 0.9s phrase tail, clamped to actual gap
-    let natural_dur = (char_count as f64 * 0.088 + 0.95).clamp(1.2, 8.5);
-    let vocal_span = gap.min(natural_dur).max(0.35);
-    let effective_end = start + vocal_span;
+    let gap = (raw_end - start).max(0.32);
 
-    // Slight pause weight on punctuation so sweeps breathe naturally at commas/periods
+    // Combine syllable count with a small consonant/character component and punctuation breath pauses
     let weights: Vec<f64> = tokens
         .iter()
         .map(|w| {
-            let base = w.chars().count().max(1) as f64;
-            let punct_bonus = if w.ends_with(',') || w.ends_with(';') {
-                1.3
+            let syl = count_syllables(w);
+            let chars = w.chars().filter(|c| c.is_alphanumeric()).count().max(1) as f64;
+            let punct_bonus = if w.ends_with(',') || w.ends_with(';') || w.ends_with('—') {
+                0.75
             } else if w.ends_with('.') || w.ends_with('!') || w.ends_with('?') {
-                1.8
+                1.10
             } else {
                 0.0
             };
-            base + punct_bonus
+            syl * 0.72 + chars * 0.14 + punct_bonus + 0.25
         })
         .collect();
+
+    let total_syllables: f64 = tokens.iter().map(|w| count_syllables(w)).sum::<f64>().max(1.0);
+    // Natural sung pacing ~0.27s per syllable + 0.35s tail (far tighter than the old +0.95s drag)
+    let natural_dur = (total_syllables * 0.27 + 0.35).clamp(0.95, 7.2);
+    // Leave a crisp 40ms breath margin before the next line begins when lines are back-to-back
+    let max_fit = if gap > 0.65 { gap - 0.04 } else { gap };
+    let vocal_span = max_fit.min(natural_dur).max(0.32);
+    let effective_end = start + vocal_span;
     let total_w: f64 = weights.iter().sum::<f64>().max(1.0);
 
     let mut words = Vec::with_capacity(tokens.len());
     let mut t = start;
     for (tok, w) in tokens.into_iter().zip(weights.into_iter()) {
         let dur = vocal_span * (w / total_w);
-        let w_end = (t + dur).min(effective_end).max(t + 0.06);
+        let w_end = (t + dur).min(effective_end).max(t + 0.05);
         words.push(LyricWord {
             text: tok.to_string(),
             start_secs: t,
@@ -1043,6 +1163,57 @@ fn is_script_compatible(
     true
 }
 
+/// Evaluates the timestamp sync precision and coverage quality of a synced LRC string.
+/// Rewards Enhanced LRC word tags (`<mm:ss.xx>`), sub-second precision (`.xx` != `.00`),
+/// healthy line density, and timestamps staying within the track duration.
+fn evaluate_lrc_sync_quality(raw_lrc: &str, duration_secs: f64) -> f64 {
+    let lines = parse_lrc(raw_lrc, duration_secs.max(30.0));
+    if lines.is_empty() {
+        return -40.0;
+    }
+
+    let mut bonus = 0.0;
+
+    // 1. Strongly reward real word-level Enhanced LRC timestamps (`<mm:ss.xx>word`)
+    let exact_word_lines = lines.iter().filter(|l| l.has_exact_word_timings).count();
+    if exact_word_lines * 2 >= lines.len() {
+        bonus += 28.0;
+    } else if exact_word_lines > 0 {
+        bonus += 10.0;
+    }
+
+    // 2. Reward sub-second precision (avoid coarse integer-second `[01:12.00]` community rips)
+    let subsec_count = lines
+        .iter()
+        .filter(|l| (l.time_secs - l.time_secs.round()).abs() > 0.03)
+        .count();
+    let subsec_ratio = subsec_count as f64 / lines.len() as f64;
+    if subsec_ratio >= 0.60 {
+        bonus += 14.0;
+    } else if subsec_ratio >= 0.25 {
+        bonus += 6.0;
+    } else if lines.len() >= 8 {
+        bonus -= 8.0;
+    }
+
+    // 3. Sanity-check line density and timestamp range against actual track duration
+    if duration_secs > 45.0 {
+        if lines.len() < 4 {
+            bonus -= 22.0;
+        }
+        let last_t = lines.last().map(|l| l.time_secs).unwrap_or(0.0);
+        if last_t > duration_secs + 6.0 {
+            // Timestamps overrun the track — clearly timed for a longer/different master!
+            bonus -= 30.0;
+        } else if last_t < duration_secs * 0.30 && lines.len() < 12 {
+            // Truncated/preview LRC
+            bonus -= 18.0;
+        }
+    }
+
+    bonus
+}
+
 fn score_candidate(rec: &LrcLibRecord, artist: &str, title: &str, duration_secs: f64) -> f64 {
     let has_synced = rec
         .synced_lyrics
@@ -1095,19 +1266,23 @@ fn score_candidate(rec: &LrcLibRecord, artist: &str, title: &str, duration_secs:
         return -1000.0;
     }
 
-    // HARD GATE 4: Strict original-recording duration compatibility — reject unmarked slowed,
-    // sped-up, or extended-remix uploads whose duration diverges from the studio recording.
+    // HARD GATE 4: High-precision continuous duration matching — an exact ±0.5s master match
+    // scores dramatically higher than a ±3.5s shifted master so we always pick the tightest sync!
     let mut duration_bonus = 0.0;
     if let Some(d) = rec.duration {
         if duration_secs > 15.0 && d > 15.0 {
             let diff = (d - duration_secs).abs();
             let ratio = duration_secs / d;
-            if diff <= 3.5 {
-                duration_bonus = 36.0;
-            } else if diff <= 9.0 && (0.91..=1.09).contains(&ratio) {
-                duration_bonus = 22.0;
-            } else if diff <= 12.0 && (0.90..=1.10).contains(&ratio) && has_artist {
-                duration_bonus = 10.0;
+            if diff <= 0.6 {
+                duration_bonus = 58.0;
+            } else if diff <= 1.5 {
+                duration_bonus = 50.0 - (diff - 0.6) * 8.0;
+            } else if diff <= 3.5 {
+                duration_bonus = 40.0 - (diff - 1.5) * 7.0;
+            } else if diff <= 8.0 && (0.92..=1.08).contains(&ratio) {
+                duration_bonus = 24.0 - (diff - 3.5) * 3.5;
+            } else if diff <= 11.0 && (0.91..=1.09).contains(&ratio) && has_artist {
+                duration_bonus = 6.0;
             } else {
                 return -1000.0;
             }
@@ -1115,7 +1290,11 @@ fn score_candidate(rec: &LrcLibRecord, artist: &str, title: &str, duration_secs:
     }
 
     let mut score = if has_synced {
-        50.0
+        55.0 + rec
+            .synced_lyrics
+            .as_deref()
+            .map(|raw| evaluate_lrc_sync_quality(raw, duration_secs))
+            .unwrap_or(0.0)
     } else if has_plain {
         20.0
     } else {
@@ -1150,7 +1329,12 @@ pub async fn fetch_lyrics_for_track(
         return Ok(None);
     }
 
-    // 1. Try fast exact `/api/get` with the strongest `(artist, title)` candidates
+    let mut best_record: Option<(f64, LrcLibRecord)> = None;
+
+    // 1. Try fast exact `/api/get` with the strongest `(artist, title)` candidates.
+    //    Keep as initial best, and only short-circuit if we already got an ultra-tight
+    //    duration match (<= 1.0s) with high-precision synced lyrics; otherwise ALSO check
+    //    `/api/search` in case a tighter-duration or word-synced record exists!
     for (artist, title) in candidates.iter().take(2) {
         if artist.is_empty() {
             continue;
@@ -1169,11 +1353,27 @@ pub async fn fetch_lyrics_for_track(
         if let Ok(resp) = req.send().await {
             if resp.status().is_success() {
                 if let Ok(rec) = resp.json::<LrcLibRecord>().await {
-                    if score_candidate(&rec, artist, title, duration_secs) >= 95.0 {
-                        if let Some(parsed) = record_to_lyrics(rec, duration_secs) {
-                            if parsed.has_synced() || parsed.instrumental {
-                                return Ok(Some(parsed));
-                            }
+                    let sc = score_candidate(&rec, artist, title, duration_secs);
+                    if sc >= 95.0 {
+                        let exact_dur = rec
+                            .duration
+                            .map(|d| (d - duration_secs).abs() <= 1.0)
+                            .unwrap_or(false);
+                        let is_word_synced = rec
+                            .synced_lyrics
+                            .as_deref()
+                            .map(|s| s.contains('<') && s.contains('>'))
+                            .unwrap_or(false);
+                        let replace = best_record
+                            .as_ref()
+                            .map(|(best_sc, _)| sc > *best_sc)
+                            .unwrap_or(true);
+                        if replace {
+                            best_record = Some((sc, rec));
+                        }
+                        if exact_dur && is_word_synced && sc >= 215.0 {
+                            return Ok(best_record
+                                .and_then(|(_, r)| record_to_lyrics(r, duration_secs)));
                         }
                     }
                 }
@@ -1181,9 +1381,8 @@ pub async fn fetch_lyrics_for_track(
         }
     }
 
-    // 2. Structured `/api/search` (track_name + artist_name first, falling back to `q=`)
+    // 2. Structured `/api/search` to compare ALL versions (tightest duration + sub-second/word sync)
     //    with strict multi-gate verification so unrelated/wrong-language songs are NEVER shown!
-    let mut best_record: Option<(f64, LrcLibRecord)> = None;
     for (artist, title) in candidates.iter().take(4) {
         let search_url = if !artist.is_empty() {
             reqwest::Url::parse_with_params(
@@ -1223,10 +1422,16 @@ pub async fn fetch_lyrics_for_track(
             }
         }
 
-        // Stop early as soon as we have a high-confidence synced match
+        // Stop early only when we have an exact-duration, high-precision synced match
         if best_record
             .as_ref()
-            .map(|(sc, r)| *sc >= 155.0 && r.synced_lyrics.is_some())
+            .map(|(sc, r)| {
+                let tight_dur = r
+                    .duration
+                    .map(|d| (d - duration_secs).abs() <= 1.0)
+                    .unwrap_or(false);
+                *sc >= 210.0 && tight_dur && r.synced_lyrics.is_some()
+            })
             .unwrap_or(false)
         {
             break;
@@ -1403,5 +1608,52 @@ mod tests {
         assert!(score_candidate(&studio_en, "Crystal Castles", "Pale Flesh", 220.0) < 0.0);
         // Same track at original studio duration passes cleanly
         assert!(score_candidate(&studio_en, "Crystal Castles", "Pale Flesh", 181.0) >= 150.0);
+    }
+
+    #[test]
+    fn respects_lrc_offset_tag_and_prefers_exact_duration_word_synced_candidate() {
+        let lrc_with_offset = "[offset:+500]\n[00:10.50]<00:10.50>Hello <00:11.00>world\n";
+        let lines = parse_lrc(lrc_with_offset, 120.0);
+        assert_eq!(lines.len(), 1);
+        assert!((lines[0].time_secs - 10.0).abs() < 1e-4);
+        assert!((lines[0].words[1].start_secs - 10.5).abs() < 1e-4);
+
+        let exact_word = LrcLibRecord {
+            track_name: "Pale Flesh".into(),
+            artist_name: "Crystal Castles".into(),
+            duration: Some(180.2),
+            instrumental: false,
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:10.25]<00:10.25>First <00:10.80>line\n[00:15.40]<00:15.40>Second <00:16.10>line".into()),
+        };
+        let shifted_coarse = LrcLibRecord {
+            track_name: "Pale Flesh".into(),
+            artist_name: "Crystal Castles".into(),
+            duration: Some(183.4),
+            instrumental: false,
+            plain_lyrics: None,
+            synced_lyrics: Some("[00:10.00]First line\n[00:15.00]Second line".into()),
+        };
+        let s_exact = score_candidate(&exact_word, "Crystal Castles", "Pale Flesh", 180.0);
+        let s_coarse = score_candidate(&shifted_coarse, "Crystal Castles", "Pale Flesh", 180.0);
+        assert!(
+            s_exact > s_coarse + 30.0,
+            "exact-duration word-synced ({s_exact}) should strongly beat shifted coarse ({s_coarse})"
+        );
+
+        // Auto leading-silence compensation triggers ONLY when extra silence matches extra duration
+        let tl = TrackLyrics {
+            synced: lines,
+            plain: Vec::new(),
+            instrumental: false,
+            original_duration_secs: Some(180.0),
+            matched_title: "T".into(),
+            matched_artist: "A".into(),
+        };
+        // 1.5s prepended silence on 181.5s upload -> shifts lyric timeline back by 1.5s
+        assert!((tl.auto_leading_offset_secs(181.5, 1.5) - 1.5).abs() < 1e-4);
+        assert!((tl.playback_to_lyric_time(11.5, 181.5, 1.5) - 10.0).abs() < 1e-4);
+        // Same 1.5s quiet intro on matching 180.0s studio duration -> ZERO false shift!
+        assert_eq!(tl.auto_leading_offset_secs(180.0, 1.5), 0.0);
     }
 }
